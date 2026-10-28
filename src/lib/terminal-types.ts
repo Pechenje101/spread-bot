@@ -138,3 +138,42 @@ export interface StateResponse {
   closedPositions: PositionRow[];
   samples: SpreadSampleRow[];
 }
+
+/* ── credential status (read-only bridge, значения секретов не покидают машину) ── */
+
+export interface CredKeyStatus {
+  name: string;
+  label: string;
+  kind: "identifier" | "secret";
+  present: boolean;
+  source: "env" | "store" | null;
+  mask: string | null;
+}
+
+export interface CredFlagStatus {
+  name: string;
+  label: string;
+  required: boolean;
+  on: boolean;
+}
+
+export interface CredVenueStatus {
+  id: string;
+  name: string;
+  type: "cex" | "dex";
+  ready: boolean;
+  missing: string[];
+  failFastMissing: string[];
+  keys: CredKeyStatus[];
+  optionalKeys: CredKeyStatus[];
+  flags: CredFlagStatus[];
+}
+
+export interface CredentialsResponse {
+  ok: boolean;
+  reason?: string;
+  backend?: { id: string; note: string };
+  generatedAt?: string;
+  venues?: CredVenueStatus[];
+  telegram?: { ready: boolean; keys: CredKeyStatus[] };
+}

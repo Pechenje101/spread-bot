@@ -21,6 +21,7 @@ import { ScreenerPanel } from "./screener-panel";
 import { SettingsPanel } from "./settings-panel";
 import { PositionsPanel } from "./positions-panel";
 import { ExportConfigDialog } from "./export-dialog";
+import { ConnectionsDialog } from "./connections-dialog";
 import type {
   PositionRow,
   StateResponse,
@@ -391,6 +392,7 @@ export function Terminal() {
               </button>
             </div>
             <ExportConfigDialog />
+            <ConnectionsDialog settings={settings ?? undefined} mode={mode} />
             <AlertDialog>
               <AlertDialogTrigger asChild>
                 <Button variant="outline" size="sm" className="gap-1.5" disabled={resetting}>
@@ -437,7 +439,8 @@ export function Terminal() {
         <div className="border-b border-rose-500/25 bg-rose-500/10">
           <p className="mx-auto max-w-[1600px] px-4 py-1.5 text-xs text-rose-200">
             Режим real: веб-терминал показывает те же сигналы, но ордера не отправляет. Исполнение —
-            локальным CLI-ботом: экспортируйте конфиг (кнопка выше) и запустите{" "}
+            локальным CLI-ботом: экспортируйте конфиг (кнопка выше), проверьте ключи бирж (кнопка
+            «Подключения») и запустите{" "}
             <code className="bg-rose-500/15 px-1 rounded num">python3 scripts/execution/run_spread_convergence.py --config config.json</code>
             . API-ключи хранятся только на вашей машине.
           </p>
