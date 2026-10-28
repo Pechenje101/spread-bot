@@ -43,6 +43,14 @@ export function SettingsPanel({
     if (settings && !draft) setDraft({ ...settings });
   }, [settings, draft]);
 
+  // mode переключается вне панели (кнопки ДЕМО/РЕАЛ в шапке): подтягиваем в draft,
+  // иначе полное сохранение молча откатило бы режим к устаревшему значению
+  useEffect(() => {
+    if (settings && draft && settings.mode !== draft.mode) {
+      setDraft((prev) => (prev ? { ...prev, mode: settings.mode } : prev));
+    }
+  }, [settings, draft]);
+
   if (!draft) {
     return (
       <Card>

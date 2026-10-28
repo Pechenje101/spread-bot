@@ -53,17 +53,17 @@ export function Terminal() {
 
   // refs for the polling loop
   const activeSymbolRef = useRef("");
-  const modeRef = useRef("demo");
   const busyRef = useRef(false);
   const seenActions = useRef<Set<string>>(new Set());
 
   activeSymbolRef.current = activeSymbol;
-  modeRef.current = settings?.mode ?? "demo";
 
   // ── initial state load ──
   const loadState = useCallback(async (selectFirst = false) => {
     try {
-      const res = await fetch("/api/state");
+      // запрашиваем сэмплы ИМЕННО активной монеты (без параметра сервер отдаёт первую из списка)
+      const sym = activeSymbolRef.current;
+      const res = await fetch(`/api/state${sym ? `?symbol=${encodeURIComponent(sym)}` : ""}`);
       if (!res.ok) throw new Error("state failed");
       const j = (await res.json()) as StateResponse;
       setSettings(j.settings);
@@ -73,10 +73,10 @@ export function Terminal() {
       if (selectFirst && !activeSymbolRef.current && j.symbols.length) {
         setActiveSymbol(j.symbols[0]);
       }
-      // seed chart with stored samples of the active symbol
-      const sym = activeSymbolRef.current || j.symbols[0];
+      // подсадка истории: только когда график пуст (после загрузки/сброса);
+      // иначе каждые 15 с живой график перезаписывался бы историей из БД
       const pts: ChartPoint[] = j.samples
-        .filter((s) => s.symbol === sym)
+        .filter((s) => s.symbol === (sym || j.symbols[0]))
         .map((s) => ({
           t: new Date(s.createdAt).getTime(),
           gross: s.entrySpreadPct,
@@ -84,7 +84,7 @@ export function Terminal() {
           pxA: s.midA ?? undefined,
           pxB: s.midB ?? undefined,
         }));
-      if (pts.length) setChart(pts.slice(-MAX_CHART));
+      if (pts.length) setChart((prev) => (prev.length ? prev : pts.slice(-MAX_CHART)));
       return j;
     } catch {
       return null;
@@ -210,6 +210,14 @@ export function Terminal() {
     return out.sort((a, b) => a.t - b.t);
   }, [openPositions, closedPositions, activeSymbol]);
 
+  // ── активную монету убрали из watchlist → переключаемся на первую доступную ──
+  useEffect(() => {
+    if (!settings || !activeSymbol) return;
+    if (!settings.symbols.includes(activeSymbol) && settings.symbols.length) {
+      selectSymbol(settings.symbols[0]);
+    }
+  }, [settings, activeSymbol, selectSymbol]);
+
   // ── actions ──
   const openSpread = async (symbol?: string) => {
     const sym = symbol ?? activeSymbol;
@@ -249,8 +257,12 @@ export function Terminal() {
         body: JSON.stringify({ id, reason: "manual" }),
       });
       const j = await res.json();
-      if (j.ok) toast.success("Спред закрыт, цикл записан в историю");
-      else toast.error(j.reason ?? "Не удалось закрыть");
+      if (j.ok) {
+        toast.success("Спред закрыт, цикл записан в историю");
+        if (j.warning) toast.warning(j.warning);
+      } else {
+        toast.error(j.reason ?? "Не удалось закрыть");
+      }
     } catch {
       toast.error("Сетевая ошибка");
     } finally {

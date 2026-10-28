@@ -171,7 +171,9 @@ export async function computeAccount(
     else losses += 1;
   }
   const balance = round6(s.demoStartingBalanceUsdt + net);
-  const marginLocked = open.length * 2 * s.tradeUsdPerPair;
+  // маржа считается по ОБЪЁМУ КАЖДОЙ позиции, а не по текущей настройке:
+  // пользователь мог сменить tradeUsdPerPair при открытых позициях
+  const marginLocked = open.reduce((sum, p) => sum + 2 * (p.tradeUsd ?? 0), 0);
   const freeMargin = round6(balance - marginLocked);
   return {
     startingBalanceUsdt: s.demoStartingBalanceUsdt,
@@ -338,6 +340,9 @@ export async function closePosition(
         pos.qtyBase * (pos.entryShortPrice - exit.shortExitPrice)
     );
     const net = round6(gross - pos.feesOpenUsd - feesClose);
+    // если стакан не вмещает объём ноги, exit-цены оптимистичны для остатка —
+    // честно предупредим (демо-упрощение, в live исполнитель делает ребаланс)
+    const exitShortfall = exit.qtyBaseFillable < pos.qtyBase * 0.999;
 
     await db.position.update({
       where: { id: pos.id },
@@ -353,7 +358,13 @@ export async function closePosition(
         closedAt: new Date(),
       },
     });
-    return { ok: true, positionId: pos.id };
+    return {
+      ok: true,
+      positionId: pos.id,
+      warning: exitShortfall
+        ? `Глубины стакана не хватает на полный объём (fillable ${exit.qtyBaseFillable.toFixed(4)} из ${pos.qtyBase.toFixed(4)}) — фактический выход был бы хуже расчётного`
+        : undefined,
+    };
   });
 }
 
@@ -433,11 +444,15 @@ export async function tick(activeSymbol?: string): Promise<TickResult> {
     where: { mode: "demo", status: "open" },
   });
 
+  // сканируем watchlist ПЛЮС монеты открытых позиций: позиция вне ватчлиста
+  // (монету убрали из списка) всё равно должна мониториться и закрываться
+  const scanSymbols = [...new Set([...symbols, ...openPositions.map((p) => p.symbol)])];
+
   const snapshots: SymbolSnapshot[] = [];
   let unrealizedSum = 0;
   const actions: string[] = [];
 
-  for (const base of symbols) {
+  for (const base of scanSymbols) {
     const snap: SymbolSnapshot = {
       symbol: base,
       ok: false,
@@ -486,7 +501,14 @@ export async function tick(activeSymbol?: string): Promise<TickResult> {
 
     // position monitoring (demo mode positions of this symbol)
     const pos = openPositions.find((p) => p.symbol === base);
-    if (pos) {
+    // позиции исполняются на ПАРЕ ИЗ НАСТРОЙКИ: если пару бирж сменили при
+    // открытой позиции, текущие стаканы a/b — ЧУЖИЕ, exit по ним считать нельзя
+    const pairMatched = Boolean(
+      pos &&
+        ((pos.venueLong === s.venueA && pos.venueShort === s.venueB) ||
+          (pos.venueLong === s.venueB && pos.venueShort === s.venueA))
+    );
+    if (pos && pairMatched) {
       const bookLong = pos.venueLong === s.venueA ? a : b;
       const bookShort = pos.venueLong === s.venueA ? b : a;
       const exit = computeExitSignal(
