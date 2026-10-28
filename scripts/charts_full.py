@@ -91,8 +91,8 @@ sys.path.insert(0, S)
 from backtest_full import run as bt_run, load as bt_load, load_funding_events, calibrate_slippage
 _rows = bt_load(); _ev = load_funding_events(); _slip, _ = calibrate_slippage()
 _s100 = {v: _slip[100][v] for v in _slip[100]}
-trA100, _, _, _ = bt_run(_rows, _ev, "A", 100, _s100)
-trB100, _, _, _ = bt_run(_rows, _ev, "B", 100, _s100)
+trA100, _, _, _, _ = bt_run(_rows, _ev, "A", 100, _s100)
+trB100, _, _, _, _ = bt_run(_rows, _ev, "B", 100, _s100)
 cfg = [("A1000", res["runs"]["A_base"]["trades"], "Mode A, $1000/ногу", "#1f4e79"),
        ("B1000", res["runs"]["B_base"]["trades"], "Mode B (бот), $1000/ногу", "#c00000"),
        ("A100", trA100, "Mode A, $100/ногу", "#5b9bd5"),

@@ -102,7 +102,9 @@ def calibrate_slippage():
 
 # ---------- engine ----------
 def run(rows, events, mode, N, slip, entry_pct=ENTRY_PCT, exit_pct=EXIT_PCT,
-        fee_aster=FEE_ASTER, fee_bybit=FEE_BYBIT, min_qvol_a=0.0):
+        fee_aster=FEE_ASTER, fee_bybit=FEE_BYBIT, min_qvol_a=0.0,
+        blackout_min=0, blackout_mode="all",
+        pre_close_min=0, pre_close_venue="bybit"):
     """mode 'A' — старый бэктест; 'B' — как живой бот (net_edge и exec-выход)."""
     sa, sb = slip["aster"], slip["bybit"]
     fa, fb = fee_aster, fee_bybit
@@ -110,9 +112,26 @@ def run(rows, events, mode, N, slip, entry_pct=ENTRY_PCT, exit_pct=EXIT_PCT,
     trades = []
     state = [0] * len(rows)
     missed_signals = 0
+    blocked_entries = 0
     window_end = rows[-1]["t"] + 60000
+    ev_min = [(t // 60000, v, r) for t, v, r in events]
 
-    def close_trade(i, forced=False):
+    def is_blocked(t_ms, d):
+        """blackout_mode: 'all' — любые сеттлменты; 'costly' — только убыточные для направления d."""
+        tm = t_ms // 60000
+        for em, v, r in ev_min:
+            if abs(em - tm) <= blackout_min:
+                if blackout_mode == "all":
+                    return True
+                if v == "aster":
+                    if (d == 1 and r < 0) or (d == -1 and r > 0):
+                        return True
+                else:
+                    if (d == -1 and r < 0) or (d == 1 and r > 0):
+                        return True
+        return False
+
+    def close_trade(i, forced=False, pre=False):
         nonlocal pos
         r = rows[i]
         d = pos["d"]
@@ -172,7 +191,7 @@ def run(rows, events, mode, N, slip, entry_pct=ENTRY_PCT, exit_pct=EXIT_PCT,
             "fund_detail": fund_detail,
             "net_usd": round(net, 2),
             "mae_spread_pp": round(mae, 3),
-            "forced": forced,
+            "forced": forced, "pre_fund_close": pre,
         })
         pos = None
 
@@ -188,6 +207,9 @@ def run(rows, events, mode, N, slip, entry_pct=ENTRY_PCT, exit_pct=EXIT_PCT,
             if abs(s) < entry_pct:
                 continue
             d = 1 if s > 0 else -1
+            if blackout_min > 0 and is_blocked(r["t"], d):
+                blocked_entries += 1
+                continue
             if d == 1:
                 L_in = r["b"] * (1 + sb["buy"] / 100)
                 S_in = r["a"] * (1 - sa["sell"] / 100)
@@ -206,8 +228,15 @@ def run(rows, events, mode, N, slip, entry_pct=ENTRY_PCT, exit_pct=EXIT_PCT,
         else:
             if not valid:
                 continue
-            # exec-спред закрытия для позиции
             d = pos["d"]
+            # принудительное закрытие незадолго до сеттлмента (не держим через фандинг)
+            if pre_close_min > 0:
+                tm = r["t"] // 60000
+                if any(v == pre_close_venue and 0 < em - tm <= pre_close_min
+                       for em, v, _ in ev_min):
+                    close_trade(i, pre=True)
+                    continue
+            # exec-спред закрытия для позиции
             if d == 1:
                 L_out = r["b"] * (1 - sb["sell"] / 100)
                 S_out = r["a"] * (1 + sa["buy"] / 100)
@@ -234,7 +263,7 @@ def run(rows, events, mode, N, slip, entry_pct=ENTRY_PCT, exit_pct=EXIT_PCT,
             if abs(s) >= entry_pct:
                 missed_signals += 1
 
-    return trades, state, open_pos, missed_signals
+    return trades, state, open_pos, missed_signals, blocked_entries
 
 
 def stats_block(trades, minutes, label):
@@ -286,10 +315,11 @@ def main():
     # --- базовые прогоны на BASE_N ---
     for mode in ("A", "B"):
         slipN = {v: slip[BASE_N][v] for v in slip[BASE_N]}
-        tr, state, op, missed = run(rows, events, mode, BASE_N, slipN)
+        tr, state, op, missed, blk = run(rows, events, mode, BASE_N, slipN)
         results["runs"][f"{mode}_base"] = {
             "stats": stats_block(tr, n_min, f"Mode {mode}, ${BASE_N}/leg"),
             "trades": tr, "open_pos": op, "missed_signals_invalid_min": missed,
+            "blocked_by_blackout": blk,
         }
         if mode == "A":
             stateA, tradesA = state, tr
@@ -311,7 +341,7 @@ def main():
     for N in NOTIONALS:
         slipN = {v: slip[N][v] for v in slip[N]}
         for mode in ("A", "B"):
-            tr, _, _, missed = run(rows, events, mode, N, slipN)
+            tr, _, _, missed, _ = run(rows, events, mode, N, slipN)
             st = stats_block(tr, n_min, f"{mode} ${N}")
             st["missed_signals_invalid_min"] = missed
             sens[f"{mode}_{N}"] = st
@@ -319,7 +349,7 @@ def main():
 
     # --- робастность: минимальный оборот Aster $50/мин ---
     slipB = {v: slip[BASE_N][v] for v in slip[BASE_N]}
-    tr, _, _, missed = run(rows, events, "A", BASE_N, slipB, min_qvol_a=50)
+    tr, _, _, missed, _ = run(rows, events, "A", BASE_N, slipB, min_qvol_a=50)
     results["runs"]["A_base_qvol50"] = {"stats": stats_block(tr, n_min, f"Mode A ${BASE_N}, aster qvol>=50$/min"),
                                         "missed_signals_invalid_min": missed}
 
@@ -336,7 +366,7 @@ def main():
     for N in (100, 500, 1000):
         slipN = {v: slip[N][v] for v in slip[N]}
         for mode in ("A", "B"):
-            tr, _, _, missed = run(rows, events, mode, N, slipN, min_qvol_a=N)
+            tr, _, _, missed, _ = run(rows, events, mode, N, slipN, min_qvol_a=N)
             st = stats_block(tr, n_min, f"Mode {mode} ${N}, строго торгуемые (qvol>={N}$)")
             st["missed_signals_invalid_min"] = missed
             results["runs"][f"{mode}_strict_{N}"] = {"stats": st}
