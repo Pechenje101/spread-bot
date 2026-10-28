@@ -1,0 +1,982 @@
+     1→#!/usr/bin/env python3
+     2→"""Bybit spot + USDT linear perpetual venue adapter."""
+     3→
+     4→from __future__ import annotations
+     5→
+     6→import hashlib
+     7→import hmac
+     8→import json
+     9→import os
+    10→import random
+    11→import sys
+    12→import time
+    13→import urllib.error
+    14→import urllib.parse
+    15→import urllib.request
+    16→from typing import Any, Optional
+    17→
+    18→from core.config import resolve_timeframes
+    19→from venues.base import make_pair
+    20→from venues.http_util import (
+    21→    credentials_file,
+    22→    http_get_json,
+    23→    parse_kline_ohlcv,
+    24→    rules_for_price,
+    25→)
+    26→
+    27→BASE = "https://api.bybit.com"
+    28→CONFIG_PATH = credentials_file()
+    29→_symbol_rules_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+    30→_futures_rules_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+    31→_spot_ticker_loaded_at: float = 0.0
+    32→_spot_ticker_prices: dict[str, float] = {}
+    33→_futures_ticker_loaded_at: float = 0.0
+    34→_futures_ticker_prices: dict[str, float] = {}
+    35→_initialized_symbols: set[str] = set()
+    36→_env_loaded = False
+    37→
+    38→# Terminal orderStatus values for linear market orders (v5 order/realtime).
+    39→# "PartiallyFilled" is NOT terminal (order still working) — market orders
+    40→# should reach a terminal state in well under a second; if they do not, the
+    41→# state is treated as UNKNOWN, never as filled.
+    42→_FUT_TERMINAL_FILLED = "Filled"
+    43→_FUT_TERMINAL_PARTIAL = "PartiallyFilledCanceled"  # canceled with 0 < cum < qty
+    44→_FUT_TERMINAL_DEAD = {"Rejected", "Cancelled", "Deactivated", "PartiallyFilledCanceled"}
+    45→_QTY_EPS = 1e-9
+    46→
+    47→KLINE_INTERVALS = {
+    48→    "1day": "D",
+    49→    "1d": "D",
+    50→    "4h": "240",
+    51→    "1week": "W",
+    52→    "1w": "W",
+    53→}
+    54→
+    55→
+    56→def _ensure_env() -> None:
+    57→    global _env_loaded
+    58→    if _env_loaded:
+    59→        return
+    60→    if os.environ.get("BYBIT_API_KEY"):
+    61→        _env_loaded = True
+    62→        return
+    63→    try:
+    64→        with open(CONFIG_PATH) as f:
+    65→            for k, v in json.load(f).get("env", {}).items():
+    66→                if v and k not in os.environ:
+    67→                    os.environ[k] = str(v)
+    68→    except (OSError, json.JSONDecodeError):
+    69→        pass
+    70→    _env_loaded = True
+    71→
+    72→
+    73→def _get_key() -> str:
+    74→    _ensure_env()
+    75→    return os.environ.get("BYBIT_API_KEY") or ""
+    76→
+    77→
+    78→def _get_secret() -> str:
+    79→    _ensure_env()
+    80→    return os.environ.get("BYBIT_SECRET_KEY") or ""
+    81→
+    82→
+    83→def _sign(payload: str) -> str:
+    84→    return hmac.new(
+    85→        _get_secret().encode(), payload.encode(), hashlib.sha256
+    86→    ).hexdigest()
+    87→
+    88→
+    89→def _api_call(
+    90→    method: str, path: str, params: Optional[dict] = None, body: Optional[dict] = None
+    91→) -> dict:
+    92→    key, secret = _get_key(), _get_secret()
+    93→    if not (key and secret):
+    94→        raise RuntimeError(
+    95→            "Bybit API credentials missing: please set BYBIT_API_KEY / BYBIT_SECRET_KEY, "
+    96→            "or configure them in ~/.funding-arb/credentials.json under env."
+    97→        )
+    98→
+    99→    recv_window = "5000"
+   100→    ts = str(int(time.time() * 1000))
+   101→
+   102→    if method == "GET" and params:
+   103→        query = urllib.parse.urlencode(params)
+   104→    else:
+   105→        query = ""
+   106→
+   107→    body_str = json.dumps(body) if body else ""
+   108→    full_path = path + ("?" + query if query else "")
+   109→
+   110→    prehash = ts + key + recv_window + (query if method == "GET" else body_str)
+   111→    sig = _sign(prehash)
+   112→
+   113→    headers = {
+   114→        "X-BAPI-API-KEY": key,
+   115→        "X-BAPI-SIGN": sig,
+   116→        "X-BAPI-TIMESTAMP": ts,
+   117→        "X-BAPI-RECV-WINDOW": recv_window,
+   118→        "Content-Type": "application/json",
+   119→    }
+   120→
+   121→    retries = 3 if method == "GET" else 1
+   122→    last_err: Optional[Exception] = None
+   123→    for attempt in range(retries):
+   124→        url = BASE + full_path
+   125→        req = urllib.request.Request(url, headers=headers, method=method)
+   126→        if body_str:
+   127→            req.data = body_str.encode()
+   128→        try:
+   129→            with urllib.request.urlopen(req, timeout=15) as resp:
+   130→                data = json.loads(resp.read().decode())
+   131→            if data.get("retCode") != 0:
+   132→                raise RuntimeError(
+   133→                    f"Bybit API error: {data.get('retMsg', data.get('retCode'))}"
+   134→                )
+   135→            return data
+   136→        except Exception as e:
+   137→            last_err = e
+   138→            if method == "GET" and attempt < retries - 1:
+   139→                time.sleep(0.5 * (attempt + 1))
+   140→                continue
+   141→            raise
+   142→    raise last_err if last_err else RuntimeError("bybit _api_call failed")
+   143→
+   144→
+   145→class BybitSpotVenue:
+   146→    venue_id = "bybit"
+   147→
+   148→    def get_ticker(self, pair: str) -> float:
+   149→        url = f"{BASE}/v5/market/tickers?category=spot&symbol={pair}"
+   150→        try:
+   151→            data = http_get_json(url)
+   152→            return float(
+   153→                data.get("result", {}).get("list", [{}])[0].get("lastPrice", 0)
+   154→            )
+   155→        except Exception:
+   156→            return 0.0
+   157→
+   158→    def get_futures_ticker(self, pair: str) -> float:
+   159→        """USDT perpetual futures last price. pair format e.g. BTCUSDT."""
+   160→        url = f"{BASE}/v5/market/tickers?category=linear&symbol={pair}"
+   161→        try:
+   162→            data = http_get_json(url)
+   163→            return float(
+   164→                data.get("result", {}).get("list", [{}])[0].get("lastPrice", 0)
+   165→            )
+   166→        except Exception:
+   167→            return 0.0
+   168→
+   169→    def get_all_spot_tickers(self, cache_sec: int = 5) -> dict[str, float]:
+   170→        """Bulk spot last prices {PAIR: price}. Cached briefly for screener loops."""
+   171→        global _spot_ticker_loaded_at, _spot_ticker_prices
+   172→        now = time.time()
+   173→        if _spot_ticker_prices and (now - _spot_ticker_loaded_at) < cache_sec:
+   174→            return dict(_spot_ticker_prices)
+   175→        try:
+   176→            data = http_get_json(f"{BASE}/v5/market/tickers?category=spot")
+   177→            _spot_ticker_prices = {
+   178→                str(r.get("symbol", "")).upper(): float(r.get("lastPrice", 0) or 0)
+   179→                for r in data.get("result", {}).get("list", [])
+   180→                if r.get("symbol")
+   181→            }
+   182→            _spot_ticker_loaded_at = now
+   183→        except Exception:
+   184→            pass
+   185→        return dict(_spot_ticker_prices)
+   186→
+   187→    def get_all_futures_tickers(self, cache_sec: int = 5) -> dict[str, float]:
+   188→        """Bulk linear perpetual last prices {BTCUSDT: price}. Cached briefly."""
+   189→        global _futures_ticker_loaded_at, _futures_ticker_prices
+   190→        now = time.time()
+   191→        if _futures_ticker_prices and (now - _futures_ticker_loaded_at) < cache_sec:
+   192→            return dict(_futures_ticker_prices)
+   193→        try:
+   194→            data = http_get_json(f"{BASE}/v5/market/tickers?category=linear")
+   195→            _futures_ticker_prices = {
+   196→                str(r.get("symbol", "")).upper(): float(r.get("lastPrice", 0) or 0)
+   197→                for r in data.get("result", {}).get("list", [])
+   198→                if r.get("symbol")
+   199→            }
+   200→            _futures_ticker_loaded_at = now
+   201→        except Exception:
+   202→            pass
+   203→        return dict(_futures_ticker_prices)
+   204→
+   205→    def get_klines(
+   206→        self, pair: str, granularity: str = "1day", limit: int = 200
+   207→    ) -> list:
+   208→        interval = KLINE_INTERVALS.get(granularity, "D")
+   209→        limit = min(limit, 1000)
+   210→        url = f"{BASE}/v5/market/kline?category=spot&symbol={pair}&interval={interval}&limit={limit}"
+   211→        try:
+   212→            data = http_get_json(url)
+   213→            return list(reversed(data.get("result", {}).get("list", [])))
+   214→        except Exception:
+   215→            return []
+   216→
+   217→    def fetch_symbol_rules(
+   218→        self, pair: str, cache_sec: int = 3600
+   219→    ) -> Optional[dict[str, Any]]:
+   220→        now = time.time()
+   221→        cached = _symbol_rules_cache.get(pair)
+   222→        if cached and (now - cached[0]) < cache_sec:
+   223→            return dict(cached[1])
+   224→        url = f"{BASE}/v5/market/instruments-info?category=spot&symbol={pair}"
+   225→        try:
+   226→            payload = http_get_json(url)
+   227→        except Exception:
+   228→            return dict(cached[1]) if cached else None
+   229→        rows = payload.get("result", {}).get("list", [])
+   230→        if not rows:
+   231→            return dict(cached[1]) if cached else None
+   232→        info = rows[0]
+   233→        lot_filter = {}
+   234→        min_notional = {}
+   235→        for f in info.get("lotSizeFilter", []):
+   236→            lot_filter = f if isinstance(f, dict) else {}
+   237→            break
+   238→        for f in info.get("minNotionalFilter", []):
+   239→            min_notional = f if isinstance(f, dict) else {}
+   240→            break
+   241→        if not lot_filter:
+   242→            lot_filter = info.get("lotSizeFilter") or {}
+   243→        if not min_notional:
+   244→            min_notional = info.get("minNotionalFilter") or {}
+   245→
+   246→        base_prec = (
+   247→            len(
+   248→                str(lot_filter.get("basePrecision", "0.000001"))
+   249→                .rstrip("0")
+   250→                .split(".")[-1]
+   251→            )
+   252→            if "." in str(lot_filter.get("basePrecision", "0.000001"))
+   253→            else 6
+   254→        )
+   255→        min_base = float(lot_filter.get("minOrderQty", 0))
+   256→        min_usdt = float(min_notional.get("minNotionalValue", 0))
+   257→        rules = {
+   258→            "symbol": pair,
+   259→            "min_trade_usdt": min_usdt,
+   260→            "min_trade_base": min_base,
+   261→            "quantity_precision": base_prec,
+   262→            "quote_precision": 2,
+   263→            "status": "Trading" if info.get("status") == "Trading" else "",
+   264→        }
+   265→        _symbol_rules_cache[pair] = (now, rules)
+   266→        return dict(rules)
+   267→
+   268→    def fetch_futures_symbol_rules(
+   269→        self, pair: str, cache_sec: int = 3600
+   270→    ) -> dict[str, Any] | None:
+   271→        now = time.time()
+   272→        cached = _futures_rules_cache.get(pair)
+   273→        if cached and (now - cached[0]) < cache_sec:
+   274→            return dict(cached[1])
+   275→        url = f"{BASE}/v5/market/instruments-info?category=linear&symbol={pair}"
+   276→        try:
+   277→            payload = http_get_json(url)
+   278→        except Exception:
+   279→            return dict(cached[1]) if cached else None
+   280→        rows = payload.get("result", {}).get("list", [])
+   281→        if not rows:
+   282→            return dict(cached[1]) if cached else None
+   283→        info = rows[0]
+   284→        lot_filter = info.get("lotSizeFilter") or {}
+   285→        qty_step = str(lot_filter.get("qtyStep", "0.001"))
+   286→        qty_prec = len(qty_step.rstrip("0").split(".")[-1]) if "." in qty_step else 3
+   287→        min_base = float(lot_filter.get("minOrderQty", 0))
+   288→        rules = {
+   289→            "symbol": pair,
+   290→            "min_trade_usdt": 0,
+   291→            "min_trade_base": min_base,
+   292→            "quantity_precision": qty_prec,
+   293→            "quote_precision": 2,
+   294→            "status": "Trading" if info.get("status") == "Trading" else "",
+   295→        }
+   296→        _futures_rules_cache[pair] = (now, rules)
+   297→        return dict(rules)
+   298→
+   299→    def transfer_asset(
+   300→        self, asset: str, amount: float, from_account: str, to_account: str
+   301→    ) -> bool:
+   302→        transfer_idx = None
+   303→        if from_account == "spot" and to_account == "futures":
+   304→            transfer_idx = "UNIFIED"
+   305→        elif from_account == "futures" and to_account == "spot":
+   306→            transfer_idx = "UNIFIED"
+   307→        else:
+   308→            return False
+   309→        try:
+   310→            _api_call(
+   311→                "POST",
+   312→                "/v5/asset/transfer/inter-transfer",
+   313→                body={
+   314→                    "transferAccountType": transfer_idx,
+   315→                    "coin": asset.upper(),
+   316→                    "amount": f"{amount:.8f}".rstrip("0").rstrip("."),
+   317→                },
+   318→            )
+   319→            return True
+   320→        except Exception:
+   321→            return False
+   322→
+   323→    def fetch_asset_market(
+   324→        self, asset: str, quote: str = "USDT", cfg: dict[str, Any] | None = None
+   325→    ) -> dict[str, Any]:
+   326→        pair = make_pair(asset, quote)
+   327→        price = self.get_ticker(pair)
+   328→        rules = self.fetch_symbol_rules(pair)
+   329→        if rules is None:
+   330→            return {
+   331→                "symbol": asset,
+   332→                "price": price,
+   333→                "rules_error": True,
+   334→                "venue": self.venue_id,
+   335→            }
+   336→        limits = rules_for_price(rules, price)
+   337→        cfg = cfg or {}
+   338→        tf = resolve_timeframes(cfg)
+   339→        klines_1d = [
+   340→            parse_kline_ohlcv(k)
+   341→            for k in self.get_klines(pair, tf["slow"]["interval"], tf["slow"]["limit"])
+   342→            if k
+   343→        ]
+   344→        klines_4h = [
+   345→            parse_kline_ohlcv(k)
+   346→            for k in self.get_klines(pair, tf["mid"]["interval"], tf["mid"]["limit"])
+   347→            if k
+   348→        ]
+   349→        klines_1w = [
+   350→            parse_kline_ohlcv(k)
+   351→            for k in self.get_klines(
+   352→                pair, tf["macro"]["interval"], tf["macro"]["limit"]
+   353→            )
+   354→            if k
+   355→        ]
+   356→        return {
+   357→            "symbol": asset,
+   358→            "pair": pair,
+   359→            "price": price,
+   360→            "rules_error": False,
+   361→            "venue": self.venue_id,
+   362→            "symbol_rules": rules,
+   363→            **limits,
+   364→            "klines_1d": klines_1d,
+   365→            "klines_4h": klines_4h,
+   366→            "klines_1w": klines_1w,
+   367→        }
+   368→
+   369→    def fetch_balances(self, coins: list[str]) -> dict[str, float]:
+   370→        balances: dict[str, float] = {c: 0.0 for c in coins}
+   371→        data = _api_call(
+   372→            "GET", "/v5/account/wallet-balance", params={"accountType": "UNIFIED"}
+   373→        )
+   374→        for acct in data.get("result", {}).get("list", []):
+   375→            for coin in acct.get("coin", []):
+   376→                c = str(coin.get("coin", "")).upper()
+   377→                if c in balances:
+   378→                    raw = (
+   379→                        coin.get("availableToWithdraw")
+   380→                        or coin.get("walletBalance")
+   381→                        or "0"
+   382→                    )
+   383→                    balances[c] = float(raw if raw else 0)
+   384→        return balances
+   385→
+   386→    def fetch_live_state(self, assets: list[str]) -> dict[str, Any]:
+   387→        balances = self.fetch_balances(assets)
+   388→        positions: dict[str, dict[str, Any]] = {}
+   389→        try:
+   390→            pos_data = _api_call(
+   391→                "GET",
+   392→                "/v5/position/list",
+   393→                params={"category": "linear", "settleCoin": "USDT"},
+   394→            )
+   395→            for pos in pos_data.get("result", {}).get("list", []):
+   396→                amt = float(pos.get("size", 0) or 0)
+   397→                if amt < 1e-9:
+   398→                    continue
+   399→                sym_raw = str(pos.get("symbol", "")).upper()
+   400→                base = (
+   401→                    sym_raw.replace("USDT", "") if sym_raw.endswith("USDT") else sym_raw
+   402→                )
+   403→                side_val = str(pos.get("side", "")).lower()
+   404→                positions[base] = {
+   405→                    "amount": amt,
+   406→                    "side": "long" if side_val == "buy" else "short",
+   407→                    "entry_price": float(pos.get("avgPrice", 0) or 0),
+   408→                    "unrealized_pnl": float(pos.get("unrealisedPnl", 0) or 0),
+   409→                    "leverage": float(pos.get("leverage", 1) or 1),
+   410→                }
+   411→        except Exception:
+   412→            pass
+   413→        return {"balances": balances, "futures_positions": positions}
+   414→
+   415→    def fetch_futures_positions(self, quote: str = "USDT") -> list[dict[str, Any]]:
+   416→        """USDT perpetual positions list (single endpoint; raises on failure)."""
+   417→        pos_data = _api_call(
+   418→            "GET",
+   419→            "/v5/position/list",
+   420→            params={"category": "linear", "settleCoin": quote.upper()},
+   421→        )
+   422→        out: list[dict[str, Any]] = []
+   423→        for pos in pos_data.get("result", {}).get("list", []) or []:
+   424→            qty = abs(float(pos.get("size", 0) or 0))
+   425→            if qty <= 1e-12:
+   426→                continue
+   427→            out.append(
+   428→                {
+   429→                    "symbol": str(pos.get("symbol", "")).upper(),
+   430→                    "side": "long"
+   431→                    if str(pos.get("side", "")).lower() == "buy"
+   432→                    else "short",
+   433→                    "qty": qty,
+   434→                    "entry_price": float(pos.get("avgPrice", 0) or 0),
+   435→                    "liq_price": float(pos.get("liqPrice", 0) or 0),
+   436→                    "leverage": float(pos.get("leverage", 1) or 1),
+   437→                    "unrealized_pnl": float(pos.get("unrealisedPnl", 0) or 0),
+   438→                }
+   439→            )
+   440→        return out
+   441→
+   442→    def initialize_futures_symbol(self, pair: str) -> None:
+   443→        if pair in _initialized_symbols:
+   444→            return
+   445→        # One-way position mode + 1x isolated margin. Failures are logged, not
+   446→        # silently swallowed: a wrong mode at order time flips/rejects orders.
+   447→        try:
+   448→            _api_call(
+   449→                "POST", "/v5/position/switch-mode", body={"coin": "USDT", "mode": 0}
+   450→            )
+   451→        except Exception as e:
+   452→            # "not modified" style errors are expected when already one-way
+   453→            print(f"bybit switch-mode {pair}: {e}", file=sys.stderr)
+   454→        try:
+   455→            _api_call(
+   456→                "POST",
+   457→                "/v5/account/set-leverage",
+   458→                params={
+   459→                    "category": "linear",
+   460→                    "symbol": pair,
+   461→                    "buyLeverage": "1",
+   462→                    "sellLeverage": "1",
+   463→                },
+   464→            )
+   465→        except Exception as e:
+   466→            print(f"bybit set-leverage {pair}: {e}", file=sys.stderr)
+   467→        try:
+   468→            _api_call(
+   469→                "POST",
+   470→                "/v5/account/set-margin-mode",
+   471→                params={
+   472→                    "category": "linear",
+   473→                    "symbol": pair,
+   474→                    "tradeMode": 1,
+   475→                },
+   476→            )
+   477→        except Exception as e:
+   478→            print(f"bybit set-margin-mode {pair}: {e}", file=sys.stderr)
+   479→        _initialized_symbols.add(pair)
+   480→
+   481→    def fetch_borrow_rates(self, coins: list[str]) -> dict[str, float]:
+   482→        """Fetch annualized borrow rates from Bybit spot margin. Returns {coin: rate_decimal}."""
+   483→        rates: dict[str, float] = {c: 0.0 for c in coins}
+   484→        for coin in coins:
+   485→            try:
+   486→                data = _api_call(
+   487→                    "GET",
+   488→                    "/v5/spot-margin-trade/data",
+   489→                    params={"vipLevel": "No VIP", "currency": coin.upper()},
+   490→                )
+   491→                for vip_group in data.get("result", {}).get("vipCoinList", []):
+   492→                    for item in vip_group.get("list", []):
+   493→                        if str(item.get("currency", "")).upper() != coin.upper():
+   494→                            continue
+   495→                        if not item.get("borrowable"):
+   496→                            continue
+   497→                        hourly = float(item.get("hourlyBorrowRate", 0) or 0)
+   498→                        if hourly > 0:
+   499→                            rates[coin.upper()] = hourly * 24 * 365
+   500→            except Exception:
+   501→                pass
+   502→        return rates
+   503→
+   504→    # ── UTA spot margin (Reverse C&C: borrow-sell / buy-repay) ────────────────────
+   505→
+   506→    def supports_reverse_arbitrage(self) -> bool:
+   507→        """UTA spot margin capability: assumed available without keys; with keys, probes toggle and attempts to enable if off."""
+   508→        if not (_get_key() and _get_secret()):
+   509→            return True
+   510→        try:
+   511→            data = _api_call("GET", "/v5/spot-margin-trade/state")
+   512→            mode = str((data.get("result") or {}).get("spotMarginMode", "0"))
+   513→            if mode == "1":
+   514→                return True
+   515→            _api_call(
+   516→                "POST",
+   517→                "/v5/spot-margin-trade/switch-mode",
+   518→                body={"spotMarginMode": "1"},
+   519→            )
+   520→            return True
+   521→        except Exception:
+   522→            return False
+   523→
+   524→    def fetch_margin_debt(self, assets: list[str]) -> dict[str, float]:
+   525→        """UTA per-coin liabilities (borrowAmount + accruedInterest), in base coin units."""
+   526→        debt: dict[str, float] = {a.upper(): 0.0 for a in assets}
+   527→        try:
+   528→            data = _api_call(
+   529→                "GET", "/v5/account/wallet-balance", params={"accountType": "UNIFIED"}
+   530→            )
+   531→            for acct in data.get("result", {}).get("list", []):
+   532→                for coin in acct.get("coin", []):
+   533→                    c = str(coin.get("coin", "")).upper()
+   534→                    if c in debt:
+   535→                        debt[c] = float(coin.get("borrowAmount", 0) or 0) + float(
+   536→                            coin.get("accruedInterest", 0) or 0
+   537→                        )
+   538→        except Exception as e:
+   539→            print(f"bybit fetch_margin_debt failed: {e}", file=sys.stderr)
+   540→        return debt
+   541→
+   542→    def margin_borrow(self, asset: str, amount: float) -> bool:
+   543→        """UTA borrowing occurs implicitly under isLeverage=1 orders; no standalone borrow interface."""
+   544→        return False
+   545→
+   546→    def margin_repay(self, asset: str, amount: float) -> bool:
+   547→        """UTA manual repayment: prefers official /v5/account/repay, falls back to quick-repayment on failure."""
+   548→        coin = asset.upper()
+   549→        amt = f"{amount:.8f}".rstrip("0").rstrip(".")
+   550→        try:
+   551→            _api_call(
+   552→                "POST",
+   553→                "/v5/account/repay",
+   554→                body={"coin": coin, "amount": amt, "repaymentType": "FLEXIBLE"},
+   555→            )
+   556→            return True
+   557→        except Exception as e:
+   558→            print(
+   559→                f"bybit margin repay {coin} via /account/repay failed: {e}",
+   560→                file=sys.stderr,
+   561→            )
+   562→        try:
+   563→            _api_call("POST", "/v5/account/quick-repayment", body={"coin": coin})
+   564→            return True
+   565→        except Exception as e:
+   566→            print(f"bybit margin repay {coin} failed: {e}", file=sys.stderr)
+   567→            return False
+   568→
+   569→    def place_margin_order(
+   570→        self,
+   571→        pair: str,
+   572→        side: str,
+   573→        amount_base: float,
+   574→        quantity_precision: int = 6,
+   575→        ref_price: float = 0.0,
+   576→    ) -> tuple[bool, dict[str, Any]]:
+   577→        """UTA spot margin market order (isLeverage=1).
+   578→
+   579→        sell: insufficient balance auto-borrows and sells; buy: bought coins auto-offset liabilities.
+   580→        Both sides measured in base quantity (buy uses marketUnit=baseCoin).
+   581→        """
+   582→        client_oid = f"qmgn{int(time.time())}{random.randint(0, 9999)}"
+   583→        sz = f"{amount_base:.{quantity_precision}f}".rstrip("0").rstrip(".")
+   584→        body: dict[str, Any] = {
+   585→            "category": "spot",
+   586→            "symbol": pair,
+   587→            "side": "Buy" if side == "buy" else "Sell",
+   588→            "orderType": "Market",
+   589→            "qty": sz or f"{amount_base:.{quantity_precision}f}",
+   590→            "isLeverage": 1,
+   591→            "orderLinkId": client_oid,
+   592→        }
+   593→        if side == "buy":
+   594→            body["marketUnit"] = "baseCoin"
+   595→        submit_ts = time.time()
+   596→        try:
+   597→            result = _api_call("POST", "/v5/order/create", body=body)
+   598→            fill_ts = time.time()
+   599→            order_id = result.get("result", {}).get("orderId", "?")
+   600→            time.sleep(0.3)
+   601→            detail = _api_call(
+   602→                "GET",
+   603→                "/v5/order/realtime",
+   604→                params={"category": "spot", "orderId": order_id},
+   605→            )
+   606→            od = detail.get("result", {}).get("list", [{}])[0]
+   607→            exec_price = float(od.get("avgPrice", 0) or ref_price)
+   608→            exec_qty = float(od.get("cumExecQty", 0) or amount_base)
+   609→            exec_quote = float(od.get("cumExecValue", 0) or exec_qty * exec_price)
+   610→            slippage = (
+   611→                round((exec_price - ref_price) / ref_price, 6)
+   612→                if ref_price and exec_price
+   613→                else None
+   614→            )
+   615→            return True, {
+   616→                "order_id": order_id,
+   617→                "exec_price": exec_price,
+   618→                "exec_qty": exec_qty,
+   619→                "exec_quote_usd": exec_quote,
+   620→                "ref_price": ref_price,
+   621→                "slippage": slippage,
+   622→                "submit_ts": round(submit_ts, 3),
+   623→                "fill_ts": round(fill_ts, 3),
+   624→                "latency_ms": round((fill_ts - submit_ts) * 1000),
+   625→                "order_status": od.get("orderStatus", ""),
+   626→            }
+   627→        except Exception as e:
+   628→            return False, {"error": str(e)}
+   629→
+   630→    def place_buy(
+   631→        self,
+   632→        pair: str,
+   633→        amount_usdt: float,
+   634→        quote_precision: int = 2,
+   635→        ref_price: float = 0.0,
+   636→    ) -> tuple[bool, dict[str, Any]]:
+   637→        client_oid = f"qbuy{int(time.time())}{random.randint(0, 9999)}"
+   638→        submit_ts = time.time()
+   639→        try:
+   640→            result = _api_call(
+   641→                "POST",
+   642→                "/v5/order/create",
+   643→                body={
+   644→                    "category": "spot",
+   645→                    "symbol": pair,
+   646→                    "side": "Buy",
+   647→                    "orderType": "Market",
+   648→                    "marketUnit": "quoteCoin",
+   649→                    "qty": f"{amount_usdt:.{quote_precision}f}",
+   650→                    "orderLinkId": client_oid,
+   651→                },
+   652→            )
+   653→            fill_ts = time.time()
+   654→            order_id = result.get("result", {}).get("orderId", "?")
+   655→            time.sleep(0.3)
+   656→            detail = _api_call(
+   657→                "GET",
+   658→                "/v5/order/realtime",
+   659→                params={"category": "spot", "orderId": order_id},
+   660→            )
+   661→            od = detail.get("result", {}).get("list", [{}])[0]
+   662→            exec_price = float(od.get("avgPrice", 0) or ref_price)
+   663→            exec_qty = float(od.get("cumExecQty", 0))
+   664→            exec_quote = float(od.get("cumExecValue", amount_usdt))
+   665→            slippage = (
+   666→                round((exec_price - ref_price) / ref_price, 6)
+   667→                if ref_price and exec_price
+   668→                else None
+   669→            )
+   670→            return True, {
+   671→                "order_id": order_id,
+   672→                "exec_price": exec_price,
+   673→                "exec_qty": exec_qty,
+   674→                "exec_quote_usd": exec_quote,
+   675→                "ref_price": ref_price,
+   676→                "slippage": slippage,
+   677→                "submit_ts": round(submit_ts, 3),
+   678→                "fill_ts": round(fill_ts, 3),
+   679→                "latency_ms": round((fill_ts - submit_ts) * 1000),
+   680→                "order_status": od.get("orderStatus", ""),
+   681→            }
+   682→        except Exception as e:
+   683→            return False, {"error": str(e)}
+   684→
+   685→    def place_sell(
+   686→        self,
+   687→        pair: str,
+   688→        amount_base: float,
+   689→        quantity_precision: int = 6,
+   690→        ref_price: float = 0.0,
+   691→    ) -> tuple[bool, dict[str, Any]]:
+   692→        client_oid = f"qsell{int(time.time())}{random.randint(0, 9999)}"
+   693→        sz = f"{amount_base:.{quantity_precision}f}".rstrip("0").rstrip(".")
+   694→        submit_ts = time.time()
+   695→        try:
+   696→            result = _api_call(
+   697→                "POST",
+   698→                "/v5/order/create",
+   699→                body={
+   700→                    "category": "spot",
+   701→                    "symbol": pair,
+   702→                    "side": "Sell",
+   703→                    "orderType": "Market",
+   704→                    "qty": sz,
+   705→                    "orderLinkId": client_oid,
+   706→                },
+   707→            )
+   708→            fill_ts = time.time()
+   709→            order_id = result.get("result", {}).get("orderId", "?")
+   710→            time.sleep(0.3)
+   711→            detail = _api_call(
+   712→                "GET",
+   713→                "/v5/order/realtime",
+   714→                params={"category": "spot", "orderId": order_id},
+   715→            )
+   716→            od = detail.get("result", {}).get("list", [{}])[0]
+   717→            exec_price = float(od.get("avgPrice", 0) or ref_price)
+   718→            exec_qty = float(od.get("cumExecQty", 0) or amount_base)
+   719→            exec_quote = exec_qty * exec_price
+   720→            slippage = (
+   721→                round((exec_price - ref_price) / ref_price, 6)
+   722→                if ref_price and exec_price
+   723→                else None
+   724→            )
+   725→            return True, {
+   726→                "order_id": order_id,
+   727→                "exec_price": exec_price,
+   728→                "exec_qty": exec_qty,
+   729→                "exec_quote_usd": exec_quote,
+   730→                "ref_price": ref_price,
+   731→                "slippage": slippage,
+   732→                "submit_ts": round(submit_ts, 3),
+   733→                "fill_ts": round(fill_ts, 3),
+   734→                "latency_ms": round((fill_ts - submit_ts) * 1000),
+   735→                "order_status": od.get("orderStatus", ""),
+   736→            }
+   737→        except Exception as e:
+   738→            return False, {"error": str(e)}
+   739→
+   740→    def _query_futures_order(
+   741→        self, order_id: str, order_link_id: str
+   742→    ) -> dict[str, Any] | None:
+   743→        """Linear order status by orderId (fallback: orderLinkId). None on error."""
+   744→        params: dict[str, str] = {"category": "linear"}
+   745→        if order_id and order_id != "?":
+   746→            params["orderId"] = order_id
+   747→        elif order_link_id:
+   748→            params["orderLinkId"] = order_link_id
+   749→        else:
+   750→            return None
+   751→        try:
+   752→            data = _api_call("GET", "/v5/order/realtime", params=params)
+   753→            lst = data.get("result", {}).get("list", []) or []
+   754→            return lst[0] if lst else None
+   755→        except Exception:
+   756→            return None
+   757→
+   758→    def _await_futures_fill(
+   759→        self,
+   760→        order_id: str,
+   761→        order_link_id: str,
+   762→        requested_qty: float,
+   763→        ref_price: float,
+   764→        submit_ts: float,
+   765→        fill_ts: float,
+   766→        *,
+   767→        poll_tries: int = 5,
+   768→        poll_delay: float = 0.3,
+   769→    ) -> tuple[bool, dict[str, Any]]:
+   770→        """Poll the order until a terminal state; NEVER trust the submit reply.
+   771→
+   772→        Returns (ok, detail). ok=True only when the venue confirms cumExecQty > 0.
+   773→        Detail carries the REAL exec_qty / exec_price / order_status; a partial
+   774→        fill (0 < cum < requested, order dead) is reported as status "partial"
+   775→        — the caller must reconcile it, never treat it as a full fill.
+   776→        An order that is still working after all polls (or whose state cannot be
+   777→        read) comes back ok=False with order_status="unknown" — the executor
+   778→        must resolve it via the positions API, not by firing more orders.
+   779→        """
+   780→        last: dict[str, Any] | None = None
+   781→        for attempt in range(poll_tries):
+   782→            od = self._query_futures_order(order_id, order_link_id)
+   783→            if od:
+   784→                last = od
+   785→                status = str(od.get("orderStatus", ""))
+   786→                cum = float(od.get("cumExecQty", 0) or 0)
+   787→                if status == _FUT_TERMINAL_FILLED or status in _FUT_TERMINAL_DEAD:
+   788→                    avg = float(od.get("avgPrice", 0) or 0) or ref_price
+   789→                    fee = float(od.get("cumExecFee", 0) or 0)
+   790→                    detail: dict[str, Any] = {
+   791→                        "order_id": order_id if order_id and order_id != "?" else od.get("orderId", "?"),
+   792→                        "exec_price": avg,
+   793→                        "exec_qty": cum,
+   794→                        "exec_quote_usd": float(od.get("cumExecValue", 0) or 0) or cum * avg,
+   795→                        "ref_price": ref_price,
+   796→                        "fee": fee,
+   797→                        "submit_ts": round(submit_ts, 3),
+   798→                        "fill_ts": round(time.time(), 3),
+   799→                        "latency_ms": round((time.time() - submit_ts) * 1000),
+   800→                        "order_status": status,
+   801→                        "requested_qty": requested_qty,
+   802→                    }
+   803→                    if cum <= _QTY_EPS:
+   804→                        detail["error"] = f"order {status} with zero fill"
+   805→                        return False, detail
+   806→                    partial = status == _FUT_TERMINAL_PARTIAL or cum < requested_qty * (1 - 1e-6)
+   807→                    detail["status"] = "partial" if partial else "filled"
+   808→                    return True, detail
+   809→                # still working (New / PartiallyFilled / Untriggered) → keep polling
+   810→            time.sleep(poll_delay)
+   811→        # Polls exhausted without a terminal state — UNKNOWN, not filled.
+   812→        cum = float((last or {}).get("cumExecQty", 0) or 0)
+   813→        return False, {
+   814→            "order_id": order_id,
+   815→            "orderLinkId": order_link_id,
+   816→            "error": "order state unknown after polling (not terminal)",
+   817→            "order_status": "unknown",
+   818→            "exec_qty": cum,
+   819→            "exec_price": float((last or {}).get("avgPrice", 0) or 0) or ref_price,
+   820→            "requested_qty": requested_qty,
+   821→            "submit_ts": round(submit_ts, 3),
+   822→        }
+   823→
+   824→    def place_futures_order(
+   825→        self,
+   826→        pair: str,
+   827→        side: str,
+   828→        amount_base: float,
+   829→        quantity_precision: int = 3,
+   830→        ref_price: float = 0.0,
+   831→    ) -> tuple[bool, dict[str, Any]]:
+   832→        """Linear USDT-perp market order with venue-confirmed fill data.
+   833→
+   834→        side: open_long / open_short / close_long / close_short.
+   835→        close_* orders are sent with reduceOnly=True so a size mismatch or race
+   836→        can never flip the position — worst case the exchange rejects them.
+   837→        One-way position mode: positionIdx defaults to 0.
+   838→        """
+   839→        bybit_side = "Buy" if side in ("open_long", "close_short") else "Sell"
+   840→        is_close = side in ("close_long", "close_short")
+   841→        client_oid = f"qfut{int(time.time())}{random.randint(0, 9999)}"
+   842→        sz = f"{amount_base:.{quantity_precision}f}".rstrip("0").rstrip(".")
+   843→        submit_ts = time.time()
+   844→
+   845→        self.initialize_futures_symbol(pair)
+   846→
+   847→        body: dict[str, Any] = {
+   848→            "category": "linear",
+   849→            "symbol": pair,
+   850→            "side": bybit_side,
+   851→            "orderType": "Market",
+   852→            "qty": sz,
+   853→            "orderLinkId": client_oid,
+   854→            "positionIdx": 0,  # one-way mode (set by initialize_futures_symbol)
+   855→        }
+   856→        if is_close:
+   857→            body["reduceOnly"] = True
+   858→
+   859→        try:
+   860→            result = _api_call("POST", "/v5/order/create", body=body)
+   861→            fill_ts = time.time()
+   862→            order_id = str(result.get("result", {}).get("orderId", "?"))
+   863→        except Exception as e:
+   864→            # The HTTP call may still have been accepted server-side — resolve
+   865→            # via orderLinkId before declaring failure (timeout ≠ rejected).
+   866→            od = self._query_futures_order("", client_oid)
+   867→            if od and float(od.get("cumExecQty", 0) or 0) > _QTY_EPS:
+   868→                return self._await_futures_fill(
+   869→                    str(od.get("orderId", "?")),
+   870→                    client_oid,
+   871→                    amount_base,
+   872→                    ref_price,
+   873→                    submit_ts,
+   874→                    time.time(),
+   875→                )
+   876→            return False, {"error": str(e), "orderLinkId": client_oid}
+   877→
+   878→        ok, detail = self._await_futures_fill(
+   879→            order_id, client_oid, amount_base, ref_price, submit_ts, fill_ts
+   880→        )
+   881→        if ok:
+   882→            avg = detail["exec_price"]
+   883→            detail["slippage"] = (
+   884→                round((avg - ref_price) / ref_price, 6)
+   885→                if ref_price and avg
+   886→                else None
+   887→            )
+   888→        return ok, detail
+   889→
+   890→    def execute_trades(
+   891→        self,
+   892→        trades: list[dict[str, Any]],
+   893→        market: dict[str, dict[str, Any]],
+   894→        dry_run: bool,
+   895→    ) -> list[dict[str, Any]]:
+   896→        results: list[dict[str, Any]] = []
+   897→        for trade in trades:
+   898→            symbol = trade["symbol"]
+   899→            mkt = market.get(symbol, {})
+   900→            pair = str(mkt.get("pair") or make_pair(symbol, "USDT"))
+   901→            ref_price = float(mkt.get("price", 0))
+   902→            record = dict(trade)
+   903→            record["dry_run"] = dry_run
+   904→            record["ref_price"] = ref_price
+   905→            record["venue"] = self.venue_id
+   906→            if dry_run:
+   907→                record["status"] = "simulated"
+   908→                record["order_id"] = None
+   909→                record["slippage"] = 0.0
+   910→                record["latency_ms"] = 0
+   911→                results.append(record)
+   912→                continue
+   913→            is_margin = str(trade.get("account", "")).lower() == "margin"
+   914→            if trade["type"] in ("buy", "sell") and is_margin:
+   915→                # Reverse C&C spot leg uses UTA spot margin (isLeverage=1 auto borrow/repay).
+   916→                ok, detail = self.place_margin_order(
+   917→                    pair,
+   918→                    trade["type"],
+   919→                    trade["amount_base"],
+   920→                    int(mkt.get("quantity_precision", 6)),
+   921→                    ref_price=ref_price,
+   922→                )
+   923→            elif trade["type"] == "buy":
+   924→                ok, detail = self.place_buy(
+   925→                    pair,
+   926→                    trade["amount_usdt"],
+   927→                    int(mkt.get("quote_precision", 2)),
+   928→                    ref_price=ref_price,
+   929→                )
+   930→            elif trade["type"] == "sell":
+   931→                ok, detail = self.place_sell(
+   932→                    pair,
+   933→                    trade["amount_base"],
+   934→                    int(mkt.get("quantity_precision", 6)),
+   935→                    ref_price=ref_price,
+   936→                )
+   937→            elif trade["type"] in (
+   938→                "open_short",
+   939→                "close_long",
+   940→                "close_short",
+   941→                "open_long",
+   942→            ):
+   943→                ok, detail = self.place_futures_order(
+   944→                    pair,
+   945→                    trade["type"],
+   946→                    trade["amount_base"],
+   947→                    int(
+   948→                        trade.get("quantity_precision")
+   949→                        or mkt.get("quantity_precision", 3)
+   950→                    ),
+   951→                    ref_price=ref_price,
+   952→                )
+   953→            else:
+   954→                ok, detail = False, {"error": f"Unknown trade type {trade['type']}"}
+   955→            # Tri-state: venue-confirmed fills only. A partial fill is never
+   956→            # "filled" — downstream reconciliation must see the shortfall.
+   957→            if ok and detail.get("status") in ("filled", "partial"):
+   958→                record["status"] = str(detail["status"])
+   959→            else:
+   960→                record["status"] = "filled" if ok else "failed"
+   961→            record["requested_qty"] = trade.get("amount_base")
+   962→            if ok:
+   963→                record.update(
+   964→                    {
+   965→                        "order_id": detail.get("order_id"),
+   966→                        "exec_price": detail.get("exec_price"),
+   967→                        "exec_qty": detail.get("exec_qty"),
+   968→                        "exec_quote_usd": detail.get("exec_quote_usd"),
+   969→                        "slippage": detail.get("slippage"),
+   970→                        "latency_ms": detail.get("latency_ms"),
+   971→                        "submit_ts": detail.get("submit_ts"),
+   972→                        "fill_ts": detail.get("fill_ts"),
+   973→                        "order_status": detail.get("order_status"),
+   974→                        "error": None,
+   975→                    }
+   976→                )
+   977→            else:
+   978→                record["order_id"] = None
+   979→                record["error"] = detail.get("error", str(detail))
+   980→            results.append(record)
+   981→        return results
+   982→

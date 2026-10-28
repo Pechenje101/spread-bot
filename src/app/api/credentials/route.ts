@@ -33,7 +33,13 @@ function runStatusScript(): Promise<string> {
     let err = "";
     child.stdout.on("data", (d) => (out += String(d)));
     child.stderr.on("data", (d) => (err += String(d)));
-    child.on("error", (e) => reject(new Error(e.code === "ENOENT" ? "python-not-found" : String(e))));
+    child.on("error", (e) =>
+      reject(
+        new Error(
+          (e as NodeJS.ErrnoException).code === "ENOENT" ? "python-not-found" : String(e)
+        )
+      )
+    );
     child.on("close", (code, signal) => {
       if (code === 0 && out.trim()) resolve(out);
       else reject(new Error(signal ? `killed (${signal})` : err.trim() || `exit ${code}`));
