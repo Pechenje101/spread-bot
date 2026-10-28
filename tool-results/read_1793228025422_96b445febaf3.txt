@@ -1,0 +1,757 @@
+     1→/**
+     2→ * Server engine — settings, demo account (mirror of core/demo_account.py
+     3→ * semantics), tick loop, open/close spread positions.
+     4→ *
+     5→ * Demo accounting: single source of truth = positions table.
+     6→ *   balance   = demoStartingBalanceUsdt + Σ netPnl(closed demo positions)
+     7→ *   margin    = 2 × tradeUsdPerPair per open position (1x margin-lock, both legs)
+     8→ *   freeMargin = balance − Σ margin(open)
+     9→ * Nothing blocks overspending (testing any amounts is the point of demo),
+    10→ * but freeMargin < 0 is reported as a warning, same as the CLI bot.
+    11→ */
+    12→
+    13→import { db } from "@/lib/db";
+    14→import type { BotSettings } from "@prisma/client";
+    15→import { fetchBooks, VENUES, type VenueId, type Book, type Level } from "./venues";
+    16→import {
+    17→  computeEntrySignal,
+    18→  computeExitSignal,
+    19→  decideEntry,
+    20→  round6,
+    21→  type EntrySignal,
+    22→  type ExitSignal,
+    23→} from "./signal";
+    24→
+    25→export const VENUE_IDS = Object.keys(VENUES) as VenueId[];
+    26→
+    27→// ── Settings ───────────────────────────────────────────────────────────────
+    28→
+    29→export async function getSettings(): Promise<BotSettings> {
+    30→  let s = await db.botSettings.findUnique({ where: { id: "main" } });
+    31→  if (!s) {
+    32→    s = await db.botSettings.create({ data: { id: "main" } });
+    33→  }
+    34→  return s;
+    35→}
+    36→
+    37→export function parseSymbols(s: BotSettings): string[] {
+    38→  try {
+    39→    const arr = JSON.parse(s.symbols);
+    40→    if (Array.isArray(arr)) {
+    41→      const clean = arr
+    42→        .map((x) => String(x).toUpperCase().replace(/USDT$|USDC$|PERP$/, "").trim())
+    43→        .filter(Boolean)
+    44→        .slice(0, 8);
+    45→      return [...new Set(clean)];
+    46→    }
+    47→  } catch {
+    48→    /* fallthrough */
+    49→  }
+    50→  return ["ERA"];
+    51→}
+    52→
+    53→/** Normalized client-facing settings shape (symbols as array, no db fields). */
+    54→export function serializeSettings(s: BotSettings) {
+    55→  const r6 = (x: number) => Math.round(x * 1e6) / 1e6;
+    56→  return {
+    57→    mode: s.mode,
+    58→    symbols: parseSymbols(s),
+    59→    venueA: s.venueA,
+    60→    venueB: s.venueB,
+    61→    feeA: r6(s.feeA),
+    62→    feeB: r6(s.feeB),
+    63→    entryThresholdPct: r6(s.entryThresholdPct),
+    64→    exitThresholdPct: r6(s.exitThresholdPct),
+    65→    tradeUsdPerPair: r6(s.tradeUsdPerPair),
+    66→    slippageBufferPct: r6(s.slippageBufferPct),
+    67→    fundingBufferPct: r6(s.fundingBufferPct),
+    68→    stopLossWidenPct: r6(s.stopLossWidenPct),
+    69→    maxHoldMinutes: s.maxHoldMinutes,
+    70→    reentryCooldownSec: s.reentryCooldownSec,
+    71→    autoTrade: s.autoTrade,
+    72→    demoStartingBalanceUsdt: r6(s.demoStartingBalanceUsdt),
+    73→  };
+    74→}
+    75→
+    76→export interface UpdateSettingsInput {
+    77→  mode?: string;
+    78→  symbols?: string[];
+    79→  venueA?: string;
+    80→  venueB?: string;
+    81→  feeA?: number;
+    82→  feeB?: number;
+    83→  entryThresholdPct?: number;
+    84→  exitThresholdPct?: number;
+    85→  tradeUsdPerPair?: number;
+    86→  slippageBufferPct?: number;
+    87→  fundingBufferPct?: number;
+    88→  stopLossWidenPct?: number;
+    89→  maxHoldMinutes?: number;
+    90→  reentryCooldownSec?: number;
+    91→  autoTrade?: boolean;
+    92→  demoStartingBalanceUsdt?: number;
+    93→}
+    94→
+    95→export async function updateSettings(patch: UpdateSettingsInput): Promise<BotSettings> {
+    96→  const data: Record<string, unknown> = {};
+    97→  if (patch.mode && ["demo", "real"].includes(patch.mode)) data.mode = patch.mode;
+    98→  if (Array.isArray(patch.symbols)) {
+    99→    const clean = patch.symbols
+   100→      .map((x) => String(x).toUpperCase().replace(/USDT$|USDC$|PERP$/, "").trim())
+   101→      .filter((x) => /^[A-Z0-9]{1,12}$/.test(x))
+   102→      .slice(0, 8);
+   103→    data.symbols = JSON.stringify([...new Set(clean.length ? clean : ["ERA"])]);
+   104→  }
+   105→  if (patch.venueA && VENUE_IDS.includes(patch.venueA as VenueId)) data.venueA = patch.venueA;
+   106→  if (patch.venueB && VENUE_IDS.includes(patch.venueB as VenueId)) data.venueB = patch.venueB;
+   107→  const clampPos = (x: number, max: number) => Math.min(Math.max(x, 0), max);
+   108→  if (typeof patch.feeA === "number") data.feeA = clampPos(patch.feeA, 1);
+   109→  if (typeof patch.feeB === "number") data.feeB = clampPos(patch.feeB, 1);
+   110→  if (typeof patch.entryThresholdPct === "number")
+   111→    data.entryThresholdPct = clampPos(patch.entryThresholdPct, 20);
+   112→  if (typeof patch.exitThresholdPct === "number")
+   113→    data.exitThresholdPct = clampPos(patch.exitThresholdPct, 20);
+   114→  if (typeof patch.tradeUsdPerPair === "number")
+   115→    data.tradeUsdPerPair = Math.min(Math.max(patch.tradeUsdPerPair, 10), 10_000_000);
+   116→  if (typeof patch.slippageBufferPct === "number")
+   117→    data.slippageBufferPct = clampPos(patch.slippageBufferPct, 5);
+   118→  if (typeof patch.fundingBufferPct === "number")
+   119→    data.fundingBufferPct = clampPos(patch.fundingBufferPct, 5);
+   120→  if (typeof patch.stopLossWidenPct === "number")
+   121→    data.stopLossWidenPct = clampPos(patch.stopLossWidenPct, 20);
+   122→  if (typeof patch.maxHoldMinutes === "number")
+   123→    data.maxHoldMinutes = Math.round(clampPos(patch.maxHoldMinutes, 60 * 24 * 30));
+   124→  if (typeof patch.reentryCooldownSec === "number")
+   125→    data.reentryCooldownSec = Math.round(clampPos(patch.reentryCooldownSec, 60 * 60 * 24 * 7));
+   126→  if (typeof patch.autoTrade === "boolean") data.autoTrade = patch.autoTrade;
+   127→  if (typeof patch.demoStartingBalanceUsdt === "number")
+   128→    data.demoStartingBalanceUsdt = Math.min(Math.max(patch.demoStartingBalanceUsdt, 10), 100_000_000);
+   129→  return db.botSettings.update({ where: { id: "main" }, data });
+   130→}
+   131→
+   132→// ── Demo account (derived from positions) ──────────────────────────────────
+   133→
+   134→export interface DemoAccount {
+   135→  startingBalanceUsdt: number;
+   136→  balanceUsdt: number; // realized: starting + Σ net PnL
+   137→  marginLockedUsdt: number;
+   138→  freeMarginUsdt: number;
+   139→  equityUsdt: number; // balance − margin + unrealized
+   140→  unrealizedPnlUsdt: number;
+   141→  realizedGrossPnlUsdt: number;
+   142→  feesPaidUsdt: number;
+   143→  realizedNetPnlUsdt: number;
+   144→  tradesClosed: number;
+   145→  openCount: number;
+   146→  wins: number;
+   147→  losses: number;
+   148→  winratePct: number | null;
+   149→  returnPct: number | null;
+   150→}
+   151→
+   152→export async function computeAccount(
+   153→  s: BotSettings,
+   154→  unrealizedPnl: number
+   155→): Promise<DemoAccount> {
+   156→  const closed = await db.position.findMany({
+   157→    where: { mode: "demo", status: "closed" },
+   158→    select: { netPnlUsd: true, grossPnlUsd: true, feesOpenUsd: true, feesCloseUsd: true },
+   159→  });
+   160→  const open = await db.position.findMany({
+   161→    where: { mode: "demo", status: "open" },
+   162→    select: { tradeUsd: true },
+   163→  });
+   164→  let net = 0;
+   165→  let gross = 0;
+   166→  let fees = 0;
+   167→  let wins = 0;
+   168→  let losses = 0;
+   169→  for (const p of closed) {
+   170→    const n = p.netPnlUsd ?? 0;
+   171→    net += n;
+   172→    gross += p.grossPnlUsd ?? 0;
+   173→    fees += (p.feesOpenUsd ?? 0) + (p.feesCloseUsd ?? 0);
+   174→    if (n >= 0) wins += 1;
+   175→    else losses += 1;
+   176→  }
+   177→  const balance = round6(s.demoStartingBalanceUsdt + net);
+   178→  // маржа считается по ОБЪЁМУ КАЖДОЙ позиции, а не по текущей настройке:
+   179→  // пользователь мог сменить tradeUsdPerPair при открытых позициях
+   180→  const marginLocked = open.reduce((sum, p) => sum + 2 * (p.tradeUsd ?? 0), 0);
+   181→  const freeMargin = round6(balance - marginLocked);
+   182→  return {
+   183→    startingBalanceUsdt: s.demoStartingBalanceUsdt,
+   184→    balanceUsdt: balance,
+   185→    marginLockedUsdt: round6(marginLocked),
+   186→    freeMarginUsdt: freeMargin,
+   187→    equityUsdt: round6(balance - marginLocked + unrealizedPnl),
+   188→    unrealizedPnlUsdt: round6(unrealizedPnl),
+   189→    realizedGrossPnlUsdt: round6(gross),
+   190→    feesPaidUsdt: round6(fees),
+   191→    realizedNetPnlUsdt: round6(net),
+   192→    tradesClosed: closed.length,
+   193→    openCount: open.length,
+   194→    wins,
+   195→    losses,
+   196→    winratePct: closed.length ? Math.round((wins / closed.length) * 10000) / 100 : null,
+   197→    returnPct: s.demoStartingBalanceUsdt > 0
+   198→      ? Math.round(((balance - s.demoStartingBalanceUsdt) / s.demoStartingBalanceUsdt) * 10000) / 100
+   199→      : null,
+   200→  };
+   201→}
+   202→
+   203→// ── Books: WS fast path + REST fallback ──────────────────────────────────
+   204→
+   205→/** quotes-ws mini-service (HTTP face); books not older than 5 s are served. */
+   206→const QUOTES_WS_HTTP = process.env.QUOTES_WS_HTTP ?? "http://127.0.0.1:3031";
+   207→let quotesWsDownUntil = 0;
+   208→
+   209→interface LiveBooksResponse {
+   210→  ok: boolean;
+   211→  books: Record<string, { bids: Level[]; asks: Level[]; tsMs: number } | null>;
+   212→}
+   213→
+   214→async function fetchLiveBooks(
+   215→  venues: [VenueId, VenueId],
+   216→  base: string
+   217→): Promise<{ a?: Book; b?: Book }> {
+   218→  if (Date.now() < quotesWsDownUntil) return {};
+   219→  try {
+   220→    const res = await fetch(
+   221→      `${QUOTES_WS_HTTP}/books?venues=${venues[0]},${venues[1]}&bases=${base}&ensure=1`,
+   222→      { signal: AbortSignal.timeout(800), cache: "no-store" }
+   223→    );
+   224→    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+   225→    const j = (await res.json()) as LiveBooksResponse;
+   226→    const out: { a?: Book; b?: Book } = {};
+   227→    const av = j.books?.[`${venues[0]}|${base.toUpperCase()}`];
+   228→    const bv = j.books?.[`${venues[1]}|${base.toUpperCase()}`];
+   229→    if (av) out.a = { bids: av.bids, asks: av.asks };
+   230→    if (bv) out.b = { bids: bv.bids, asks: bv.asks };
+   231→    return out;
+   232→  } catch {
+   233→    quotesWsDownUntil = Date.now() + 5_000; // don't hammer a dead service
+   234→    return {};
+   235→  }
+   236→}
+   237→
+   238→export interface BooksResult {
+   239→  a?: Book;
+   240→  b?: Book;
+   241→  errors: { a?: string; b?: string };
+   242→  srcA: "ws" | "rest";
+   243→  srcB: "ws" | "rest";
+   244→}
+   245→
+   246→/** WS books from the mini-service when fresh, REST snapshot otherwise. */
+   247→export async function fetchBooksAuto(
+   248→  venues: [VenueId, VenueId],
+   249→  base: string
+   250→): Promise<BooksResult> {
+   251→  const live = await fetchLiveBooks(venues, base);
+   252→  if (live.a && live.b) return { a: live.a, b: live.b, errors: {}, srcA: "ws", srcB: "ws" };
+   253→  const rest = await fetchBooks(venues, base);
+   254→  return {
+   255→    a: live.a ?? rest.a,
+   256→    b: live.b ?? rest.b,
+   257→    errors: {
+   258→      a: live.a ? undefined : rest.errors.a,
+   259→      b: live.b ? undefined : rest.errors.b,
+   260→    },
+   261→    srcA: live.a ? "ws" : "rest",
+   262→    srcB: live.b ? "ws" : "rest",
+   263→  };
+   264→}
+   265→
+   266→// ── Fees / PnL helpers ─────────────────────────────────────────────────────
+   267→
+   268→function feeOf(s: BotSettings, venue: "a" | "b"): number {
+   269→  return (venue === "a" ? s.feeA : s.feeB) / 100;
+   270→}
+   271→
+   272→function openFeesUsd(
+   273→  s: BotSettings,
+   274→  longVenue: "a" | "b",
+   275→  qty: number,
+   276→  longPrice: number,
+   277→  shortPrice: number
+   278→): number {
+   279→  const feeLong = feeOf(s, longVenue);
+   280→  const feeShort = feeOf(s, longVenue === "a" ? "b" : "a");
+   281→  return round6(qty * longPrice * feeLong + qty * shortPrice * feeShort);
+   282→}
+   283→
+   284→function closeFeesUsd(
+   285→  s: BotSettings,
+   286→  longVenue: "a" | "b",
+   287→  qty: number,
+   288→  longExit: number,
+   289→  shortExit: number
+   290→): number {
+   291→  return openFeesUsd(s, longVenue, qty, longExit, shortExit);
+   292→}
+   293→
+   294→// ── Mutation lock (avoid double-open / double-close races) ─────────────────
+   295→
+   296→let mutex: Promise<unknown> = Promise.resolve();
+   297→function withLock<T>(fn: () => Promise<T>): Promise<T> {
+   298→  const next = mutex.then(fn, fn);
+   299→  mutex = next.catch(() => undefined);
+   300→  return next;
+   301→}
+   302→
+   303→// ── Open / close ───────────────────────────────────────────────────────────
+   304→
+   305→export interface ActionResult {
+   306→  ok: boolean;
+   307→  reason?: string;
+   308→  positionId?: string;
+   309→  warning?: string;
+   310→}
+   311→
+   312→export async function openPosition(
+   313→  symbol: string,
+   314→  opts: { force?: boolean } = {}
+   315→): Promise<ActionResult> {
+   316→  return withLock(async () => {
+   317→    const s = await getSettings();
+   318→    if (s.mode !== "demo")
+   319→      return { ok: false, reason: "В режиме real исполнение выполняет локальный CLI-бот. Здесь доступны сигналы и экспорт конфига." };
+   320→    const base = symbol.toUpperCase().replace(/USDT$|USDC$|PERP$/, "");
+   321→    const existing = await db.position.findFirst({
+   322→      where: { mode: "demo", status: "open", symbol: base },
+   323→    });
+   324→    if (existing) return { ok: false, reason: `Позиция по ${base} уже открыта` };
+   325→
+   326→    const venues: [VenueId, VenueId] = [s.venueA as VenueId, s.venueB as VenueId];
+   327→    const { a, b, errors } = await fetchBooksAuto(venues, base);
+   328→    if (!a || !b)
+   329→      return {
+   330→        ok: false,
+   331→        reason: `Стакан недоступен: ${[
+   332→          errors.a ? `${s.venueA}: ${errors.a}` : "",
+   333→          errors.b ? `${s.venueB}: ${errors.b}` : "",
+   334→        ].filter(Boolean).join("; ")}`,
+   335→      };
+   336→    const sig = computeEntrySignal(a, b, s.venueA, s.venueB, {
+   337→      tradeUsd: s.tradeUsdPerPair,
+   338→      feeA: s.feeA,
+   339→      feeB: s.feeB,
+   340→      slippageBufferPct: s.slippageBufferPct,
+   341→      fundingBufferPct: s.fundingBufferPct,
+   342→    });
+   343→    if (!sig.ok) return { ok: false, reason: sig.reason ?? "сигнал не рассчитан" };
+   344→    if (!opts.force && sig.depthShortfall)
+   345→      return { ok: false, reason: "Глубины стакана не хватает на полный объём (fillable < target)" };
+   346→
+   347→    const fees = openFeesUsd(s, sig.longVenue, sig.qtyBaseTarget, sig.longEntryPrice, sig.shortEntryPrice);
+   348→    const pos = await db.position.create({
+   349→      data: {
+   350→        mode: "demo",
+   351→        symbol: base,
+   352→        venueLong: sig.longVenue === "a" ? s.venueA : s.venueB,
+   353→        venueShort: sig.longVenue === "a" ? s.venueB : s.venueA,
+   354→        qtyBase: sig.qtyBaseTarget,
+   355→        tradeUsd: s.tradeUsdPerPair,
+   356→        entryLongPrice: sig.longEntryPrice,
+   357→        entryShortPrice: sig.shortEntryPrice,
+   358→        entrySpreadPct: sig.grossEntrySpreadPct,
+   359→        entryNetEdgePct: sig.netEdgePct,
+   360→        feesOpenUsd: fees,
+   361→        status: "open",
+   362→      },
+   363→    });
+   364→    const acc = await computeAccount(s, 0);
+   365→    return {
+   366→      ok: true,
+   367→      positionId: pos.id,
+   368→      warning: acc.freeMarginUsdt < 0 ? "Свободная маржа демо-счёта ушла в минус — нереалистичная настройка объёма" : undefined,
+   369→    };
+   370→  });
+   371→}
+   372→
+   373→export async function closePosition(
+   374→  positionId: string,
+   375→  reason: "signal" | "manual" | "stoploss" | "maxhold"
+   376→): Promise<ActionResult> {
+   377→  return withLock(async () => {
+   378→    const s = await getSettings();
+   379→    if (s.mode !== "demo")
+   380→      return { ok: false, reason: "В режиме real закрытие выполняет локальный CLI-бот" };
+   381→    const pos = await db.position.findUnique({ where: { id: positionId } });
+   382→    if (!pos || pos.status !== "open") return { ok: false, reason: "Позиция не найдена или уже закрыта" };
+   383→
+   384→    // Закрываем по ПАРЕ ПОЗИЦИИ, а не по текущим настройкам: пользователь мог
+   385→    // сменить venueA/venueB при открытой позиции — чужие стаканы дадут ложный exit.
+   386→    const posVenues: [VenueId, VenueId] = [pos.venueLong, pos.venueShort] as [VenueId, VenueId];
+   387→    const { a, b, errors } = await fetchBooksAuto(posVenues, pos.symbol);
+   388→    if (!a || !b)
+   389→      return {
+   390→        ok: false,
+   391→        reason: `Стакан недоступен: ${[
+   392→          errors.a ? `${pos.venueLong}: ${errors.a}` : "",
+   393→          errors.b ? `${pos.venueShort}: ${errors.b}` : "",
+   394→        ].filter(Boolean).join("; ")}`,
+   395→      };
+   396→
+   397→    const bookLong = a;
+   398→    const bookShort = b;
+   399→    const exit: ExitSignal = computeExitSignal(
+   400→      { qtyBase: pos.qtyBase, entrySpreadPct: pos.entrySpreadPct },
+   401→      bookLong,
+   402→      bookShort
+   403→    );
+   404→    if (!exit.ok) return { ok: false, reason: exit.reason ?? "выход не рассчитан" };
+   405→
+   406→    const feesClose = closeFeesUsd(s, pos.venueLong === s.venueA ? "a" : "b", pos.qtyBase, exit.longExitPrice, exit.shortExitPrice);
+   407→    const gross = round6(
+   408→      pos.qtyBase * (exit.longExitPrice - pos.entryLongPrice) +
+   409→        pos.qtyBase * (pos.entryShortPrice - exit.shortExitPrice)
+   410→    );
+   411→    const net = round6(gross - pos.feesOpenUsd - feesClose);
+   412→    // если стакан не вмещает объём ноги, exit-цены оптимистичны для остатка —
+   413→    // честно предупредим (демо-упрощение, в live исполнитель делает ребаланс)
+   414→    const exitShortfall = exit.qtyBaseFillable < pos.qtyBase * 0.999;
+   415→
+   416→    await db.position.update({
+   417→      where: { id: pos.id },
+   418→      data: {
+   419→        status: "closed",
+   420→        exitLongPrice: exit.longExitPrice,
+   421→        exitShortPrice: exit.shortExitPrice,
+   422→        exitSpreadPct: exit.exitSpreadPct,
+   423→        feesCloseUsd: feesClose,
+   424→        grossPnlUsd: gross,
+   425→        netPnlUsd: net,
+   426→        closeReason: reason,
+   427→        closedAt: new Date(),
+   428→      },
+   429→    });
+   430→    return {
+   431→      ok: true,
+   432→      positionId: pos.id,
+   433→      warning: exitShortfall
+   434→        ? `Глубины стакана не хватает на полный объём (fillable ${exit.qtyBaseFillable.toFixed(4)} из ${pos.qtyBase.toFixed(4)}) — фактический выход был бы хуже расчётного`
+   435→        : undefined,
+   436→    };
+   437→  });
+   438→}
+   439→
+   440→// ── Tick ───────────────────────────────────────────────────────────────────
+   441→
+   442→export interface SymbolSnapshot {
+   443→  symbol: string;
+   444→  ok: boolean;
+   445→  reason?: string;
+   446→  venueA: string;
+   447→  venueB: string;
+   448→  bookA?: { bid: number; ask: number };
+   449→  bookB?: { bid: number; ask: number };
+   450→  quoteSource?: "ws" | "rest"; // обе ноги из WS-стаканов (quotes-ws) или REST
+   451→  sig?: Pick<
+   452→    EntrySignal,
+   453→    | "longVenue"
+   454→    | "shortVenue"
+   455→    | "grossEntrySpreadPct"
+   456→    | "netEdgePct"
+   457→    | "roundtripFeePct"
+   458→    | "depthShortfall"
+   459→    | "qtyBaseTarget"
+   460→    | "longEntryPrice"
+   461→    | "shortEntryPrice"
+   462→    | "longWorstPrice"
+   463→    | "shortWorstPrice"
+   464→  >;
+   465→  entry: boolean; // entry decision right now
+   466→  position?: {
+   467→    id: string;
+   468→    openedAt: string;
+   469→    holdMinutes: number;
+   470→    entrySpreadPct: number;
+   471→    entryNetEdgePct: number;
+   472→    unrealizedPnlUsd: number;
+   473→    unrealizedPct: number;
+   474→    exitSpreadPct: number;
+   475→    exit: boolean; // exit decision right now
+   476→    longExitPrice: number;
+   477→    shortExitPrice: number;
+   478→  };
+   479→  action?: string; // what the engine did on this tick
+   480→}
+   481→
+   482→export interface TickResult {
+   483→  serverTimeMs: number;
+   484→  mode: string;
+   485→  snapshots: SymbolSnapshot[];
+   486→  account: DemoAccount;
+   487→  settings: {
+   488→    mode: string;
+   489→    symbols: string[];
+   490→    venueA: string;
+   491→    venueB: string;
+   492→    feeA: number;
+   493→    feeB: number;
+   494→    entryThresholdPct: number;
+   495→    exitThresholdPct: number;
+   496→    tradeUsdPerPair: number;
+   497→    slippageBufferPct: number;
+   498→    fundingBufferPct: number;
+   499→    stopLossWidenPct: number;
+   500→    maxHoldMinutes: number;
+   501→    reentryCooldownSec: number;
+   502→    autoTrade: boolean;
+   503→    demoStartingBalanceUsdt: number;
+   504→  };
+   505→}
+   506→
+   507→const SAMPLE_KEEP = 400;
+   508→
+   509→export async function tick(activeSymbol?: string): Promise<TickResult> {
+   510→  const s = await getSettings();
+   511→  const symbols = parseSymbols(s);
+   512→  const venues: [VenueId, VenueId] = [s.venueA as VenueId, s.venueB as VenueId];
+   513→
+   514→  const openPositions = await db.position.findMany({
+   515→    where: { mode: "demo", status: "open" },
+   516→  });
+   517→
+   518→  // сканируем watchlist ПЛЮС монеты открытых позиций: позиция вне ватчлиста
+   519→  // (монету убрали из списка) всё равно должна мониториться и закрываться
+   520→  const scanSymbols = [...new Set([...symbols, ...openPositions.map((p) => p.symbol)])];
+   521→
+   522→  const snapshots: SymbolSnapshot[] = [];
+   523→  let unrealizedSum = 0;
+   524→  const actions: string[] = [];
+   525→
+   526→  for (const base of scanSymbols) {
+   527→    const snap: SymbolSnapshot = {
+   528→      symbol: base,
+   529→      ok: false,
+   530→      venueA: s.venueA,
+   531→      venueB: s.venueB,
+   532→      entry: false,
+   533→    };
+   534→    const { a, b, errors, srcA, srcB } = await fetchBooksAuto(venues, base);
+   535→    if (!a || !b) {
+   536→      snap.reason = [
+   537→        errors.a ? `${s.venueA}: ${errors.a}` : "",
+   538→        errors.b ? `${s.venueB}: ${errors.b}` : "",
+   539→      ]
+   540→        .filter(Boolean)
+   541→        .join("; ");
+   542→      snapshots.push(snap);
+   543→      continue;
+   544→    }
+   545→    snap.ok = true;
+   546→    snap.quoteSource = srcA === "ws" && srcB === "ws" ? "ws" : "rest";
+   547→    snap.bookA = { bid: a.bids[0][0], ask: a.asks[0][0] };
+   548→    snap.bookB = { bid: b.bids[0][0], ask: b.asks[0][0] };
+   549→
+   550→    const sig = computeEntrySignal(a, b, s.venueA, s.venueB, {
+   551→      tradeUsd: s.tradeUsdPerPair,
+   552→      feeA: s.feeA,
+   553→      feeB: s.feeB,
+   554→      slippageBufferPct: s.slippageBufferPct,
+   555→      fundingBufferPct: s.fundingBufferPct,
+   556→    });
+   557→    if (sig.ok) {
+   558→      snap.sig = {
+   559→        longVenue: sig.longVenue,
+   560→        shortVenue: sig.shortVenue,
+   561→        grossEntrySpreadPct: sig.grossEntrySpreadPct,
+   562→        netEdgePct: sig.netEdgePct,
+   563→        roundtripFeePct: sig.roundtripFeePct,
+   564→        depthShortfall: sig.depthShortfall,
+   565→        qtyBaseTarget: sig.qtyBaseTarget,
+   566→        longEntryPrice: sig.longEntryPrice,
+   567→        shortEntryPrice: sig.shortEntryPrice,
+   568→        longWorstPrice: sig.longWorstPrice,
+   569→        shortWorstPrice: sig.shortWorstPrice,
+   570→      };
+   571→      snap.entry = decideEntry(sig, s.entryThresholdPct);
+   572→    }
+   573→
+   574→    // position monitoring (demo mode positions of this symbol)
+   575→    const pos = openPositions.find((p) => p.symbol === base);
+   576→    // позиции исполняются на ПАРЕ ИЗ НАСТРОЙКИ: если пару бирж сменили при
+   577→    // открытой позиции, текущие стаканы a/b — ЧУЖИЕ, exit по ним считать нельзя
+   578→    const pairMatched = Boolean(
+   579→      pos &&
+   580→        ((pos.venueLong === s.venueA && pos.venueShort === s.venueB) ||
+   581→          (pos.venueLong === s.venueB && pos.venueShort === s.venueA))
+   582→    );
+   583→    if (pos && pairMatched) {
+   584→      const bookLong = pos.venueLong === s.venueA ? a : b;
+   585→      const bookShort = pos.venueLong === s.venueA ? b : a;
+   586→      const exit = computeExitSignal(
+   587→        { qtyBase: pos.qtyBase, entrySpreadPct: pos.entrySpreadPct },
+   588→        bookLong,
+   589→        bookShort
+   590→      );
+   591→      if (exit.ok) {
+   592→        const feesClose = closeFeesUsd(s, pos.venueLong === s.venueA ? "a" : "b", pos.qtyBase, exit.longExitPrice, exit.shortExitPrice);
+   593→        const unrl = round6(
+   594→          pos.qtyBase * (exit.longExitPrice - pos.entryLongPrice) +
+   595→            pos.qtyBase * (pos.entryShortPrice - exit.shortExitPrice) -
+   596→            pos.feesOpenUsd -
+   597→            feesClose
+   598→        );
+   599→        unrealizedSum += unrl;
+   600→        const holdMinutes = (Date.now() - pos.openedAt.getTime()) / 60000;
+   601→        // Stop-loss считается по ИСПОЛНЯЕМОМУ EXIT-спреду открытой позиции
+   602→        // (сколько стоит закрыться сейчас), а не по текущему входному сигналу:
+   603→        // sig.grossEntrySpreadPct — спред ОТКРЫТИЯ новой сделки, у позиции своя сторона книги.
+   604→        const stopHit =
+   605→          s.stopLossWidenPct > 0 &&
+   606→          exit.exitSpreadPct >= pos.entrySpreadPct + s.stopLossWidenPct;
+   607→        const holdHit = s.maxHoldMinutes > 0 && holdMinutes >= s.maxHoldMinutes;
+   608→        const exitNow = exit.exitSpreadPct <= s.exitThresholdPct;
+   609→        snap.position = {
+   610→          id: pos.id,
+   611→          openedAt: pos.openedAt.toISOString(),
+   612→          holdMinutes: Math.round(holdMinutes * 10) / 10,
+   613→          entrySpreadPct: pos.entrySpreadPct,
+   614→          entryNetEdgePct: pos.entryNetEdgePct,
+   615→          unrealizedPnlUsd: unrl,
+   616→          unrealizedPct: round6((unrl / Math.max(1, pos.tradeUsd * 2)) * 100),
+   617→          exitSpreadPct: exit.exitSpreadPct,
+   618→          exit: exitNow || stopHit || holdHit,
+   619→          longExitPrice: exit.longExitPrice,
+   620→          shortExitPrice: exit.shortExitPrice,
+   621→        };
+   622→        // auto-close in demo mode
+   623→        if (s.mode === "demo" && s.autoTrade && (exitNow || stopHit || holdHit)) {
+   624→          const why = stopHit ? "stoploss" : holdHit ? "maxhold" : "signal";
+   625→          const res = await closePosition(pos.id, why);
+   626→          if (res.ok) {
+   627→            snap.action =
+   628→              why === "signal"
+   629→                ? `Закрыто по сигналу: спред сошёлся до ${exit.exitSpreadPct.toFixed(3)}%`
+   630→                : why === "stoploss"
+   631→                  ? `Аварийное закрытие: спред разошёлся шире входного на ${s.stopLossWidenPct}%`
+   632→                  : `Закрыто по лимиту удержания ${s.maxHoldMinutes} мин`;
+   633→            actions.push(`${base}: ${snap.action}`);
+   634→          }
+   635→        }
+   636→      }
+   637→    }
+   638→
+   639→    // auto-open in demo mode (с кулдауном ре-входа после аварийного закрытия:
+   640→    // паритет с reentryCooldownSec в CLI-раннере — stateless, из ledger)
+   641→    const stillOpen = await db.position.findFirst({
+   642→      where: { mode: "demo", status: "open", symbol: base },
+   643→    });
+   644→    if (s.mode === "demo" && s.autoTrade && !stillOpen && snap.entry) {
+   645→      let cooldownLeftSec = 0;
+   646→      if (s.reentryCooldownSec > 0) {
+   647→        const lastEmergency = await db.position.findFirst({
+   648→          where: {
+   649→            mode: "demo",
+   650→            status: "closed",
+   651→            symbol: base,
+   652→            closeReason: { in: ["stoploss", "maxhold"] },
+   653→          },
+   654→          orderBy: { closedAt: "desc" },
+   655→          select: { closedAt: true },
+   656→        });
+   657→        if (lastEmergency?.closedAt) {
+   658→          const elapsed = (Date.now() - lastEmergency.closedAt.getTime()) / 1000;
+   659→          cooldownLeftSec = Math.max(0, Math.round(s.reentryCooldownSec - elapsed));
+   660→        }
+   661→      }
+   662→      if (cooldownLeftSec > 0) {
+   663→        snap.action = `Сигнал есть, но ре-вход заблокирован кулдауном после аварийного закрытия — ещё ${cooldownLeftSec} с`;
+   664→      } else {
+   665→        const res = await openPosition(base);
+   666→        if (res.ok) {
+   667→          snap.action = `Открыто по сигналу: net_edge ${sig.netEdgePct.toFixed(3)}% ≥ порога ${s.entryThresholdPct}%`;
+   668→          actions.push(`${base}: ${snap.action}`);
+   669→        } else if (res.reason) {
+   670→          snap.action = `Сигнал есть, но открытие отклонено: ${res.reason}`;
+   671→        }
+   672→      }
+   673→    }
+   674→
+   675→    // persist sample for EVERY scanned symbol (screener keeps history per coin)
+   676→    if (sig.ok) {
+   677→      await db.spreadSample.create({
+   678→        data: {
+   679→          symbol: base,
+   680→          venueA: s.venueA,
+   681→          venueB: s.venueB,
+   682→          entrySpreadPct: sig.grossEntrySpreadPct,
+   683→          netEdgePct: sig.netEdgePct,
+   684→          // mid-цены монеты для реал-тайм графика цены
+   685→          midA: round6((a.bids[0][0] + a.asks[0][0]) / 2),
+   686→          midB: round6((b.bids[0][0] + b.asks[0][0]) / 2),
+   687→          positionOpen: Boolean(pos),
+   688→        },
+   689→      });
+   690→      // prune: keep newest SAMPLE_KEEP rows for this symbol
+   691→      const old = await db.spreadSample.findMany({
+   692→        where: { symbol: base },
+   693→        orderBy: { createdAt: "desc" },
+   694→        skip: SAMPLE_KEEP,
+   695→        take: 200,
+   696→        select: { id: true },
+   697→      });
+   698→      if (old.length) {
+   699→        await db.spreadSample.deleteMany({ where: { id: { in: old.map((r) => r.id) } } });
+   700→      }
+   701→    }
+   702→
+   703→    snapshots.push(snap);
+   704→  }
+   705→
+   706→  const account = await computeAccount(s, unrealizedSum);
+   707→  return {
+   708→    serverTimeMs: Date.now(),
+   709→    mode: s.mode,
+   710→    snapshots,
+   711→    account,
+   712→    settings: serializeSettings(s),
+   713→  };
+   714→}
+   715→
+   716→// ── Export config for the local CLI bot ────────────────────────────────────
+   717→
+   718→export async function buildCliConfig(): Promise<Record<string, unknown>> {
+   719→  const s = await getSettings();
+   720→  const symbols = parseSymbols(s);
+   721→  return {
+   722→    strategy: "spread_convergence",
+   723→    strategyId: "spread-convergence",
+   724→    mode: s.mode === "real" ? "real" : "demo",
+   725→    demoStartingBalanceUsdt: s.demoStartingBalanceUsdt,
+   726→    dry_run: s.mode !== "real",
+   727→    cash: "USDT",
+   728→    spreadConvergence: {
+   729→      symbols,
+   730→      symbol: symbols[0] ?? "",
+   731→      venues: [s.venueA, s.venueB],
+   732→      entryThresholdPct: s.entryThresholdPct,
+   733→      exitThresholdPct: s.exitThresholdPct,
+   734→      tradeUsdPerPair: s.tradeUsdPerPair,
+   735→      maxConcurrentPairs: Math.max(1, symbols.length),
+   736→      takerFeePct: { [s.venueA]: s.feeA, [s.venueB]: s.feeB },
+   737→      slippageBufferPct: s.slippageBufferPct,
+   738→      fundingBufferPct: s.fundingBufferPct,
+   739→      autoDirection: true,
+   740→      fixedLongVenue: "",
+   741→      maxQuoteAgeSec: 3.0,
+   742→      bookLimit: 50,
+   743→      pollIntervalSec: 10,
+   744→      parallelLegs: false,
+   745→      qtyTolerancePct: 0.1,
+   746→      rebalanceSkewPct: 1.0,
+   747→      autoRebalance: true,
+   748→      watcherCheckLegs: true,
+   749→      stopLossWidenPct: s.stopLossWidenPct,
+   750→      maxHoldMinutes: s.maxHoldMinutes,
+   751→      reentryCooldownSec: s.reentryCooldownSec,
+   752→    },
+   753→  };
+   754→}
+   755→
+   756→export type { Book };
+   757→

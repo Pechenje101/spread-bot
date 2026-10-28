@@ -29,10 +29,11 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
-import { AlertTriangle, ArrowDownRight, ArrowUpRight, Loader2, Pause, Play, Zap } from "lucide-react";
+import { AlertTriangle, ArrowDownRight, ArrowUpRight, Loader2, Pause, Play, SlidersHorizontal, Zap } from "lucide-react";
 import type { SymbolSnapshot, TerminalSettings } from "@/lib/terminal-types";
 import { VENUES, type VenueId } from "@/lib/venues";
 import { fmtPct, fmtPx, fmtQty, fmtTime, fmtUsd } from "@/lib/format";
+import { NumField } from "./num-field";
 
 export interface ChartPoint {
   t: number;
@@ -65,6 +66,8 @@ interface MonitorProps {
   onPollMsChange: (ms: number) => void;
   /** живой возраст котировок активной пары (WS), мс; null — WS недоступен */
   wsFeedAgeMs: number | null;
+  /** быстрое изменение объёма/плеча (сохраняется сразу в настройки) */
+  onQuickSettings: (patch: { tradeUsdPerPair?: number; leverage?: number }) => void;
 }
 
 function venueName(id: string): string {
@@ -129,6 +132,7 @@ export function Monitor({
   pollMs,
   onPollMsChange,
   wsFeedAgeMs,
+  onQuickSettings,
 }: MonitorProps) {
   const sig = snapshot?.sig;
   const pos = snapshot?.position;
@@ -281,6 +285,7 @@ export function Monitor({
                     </p>
                   </div>
                 )}
+                <QuickSizeControls settings={settings} posOpen={Boolean(pos)} onQuickSettings={onQuickSettings} />
                 <div className="flex gap-2">
                   {pos ? (
                     <Button
@@ -310,7 +315,9 @@ export function Monitor({
                               ? "В режиме real исполнение выполняет локальный CLI-бот"
                               : !snapshot.ok
                                 ? "Нет данных стакана"
-                                : "Нет открытой возможности (или уже есть позиция)"}
+                                : pos
+                                  ? "Позиция уже открыта"
+                                  : "Сигнала входа сейчас нет"}
                           </TooltipContent>
                         )}
                       </Tooltip>
@@ -547,5 +554,53 @@ function LegCard({
         </div>
       </CardContent>
     </Card>
+  );
+}
+
+/** Быстрый контроль объёма и плеча прямо в мониторе — сохраняется сразу. */
+function QuickSizeControls({
+  settings,
+  posOpen,
+  onQuickSettings,
+}: {
+  settings: TerminalSettings | undefined;
+  posOpen: boolean;
+  onQuickSettings: (patch: { tradeUsdPerPair?: number; leverage?: number }) => void;
+}) {
+  if (!settings) return null;
+  const vol = settings.tradeUsdPerPair;
+  const lev = Math.max(1, settings.leverage);
+  const margin = (2 * vol) / lev;
+  return (
+    <div className="rounded-md border border-border px-3 py-2.5 space-y-2">
+      <div className="flex items-center justify-between">
+        <p className="text-xs font-medium inline-flex items-center gap-1.5">
+          <SlidersHorizontal className="h-3.5 w-3.5 text-muted-foreground" />
+          Размер / плечо
+        </p>
+        <p className="text-[11px] text-muted-foreground num">
+          маржа пары ≈ ${fmtUsd(margin, 0)}
+          {posOpen ? " · новая позиция" : ""}
+        </p>
+      </div>
+      <div className="grid grid-cols-2 gap-2">
+        <NumField
+          id="quickTradeUsd"
+          label="Объём на ногу"
+          value={vol}
+          onCommit={(n) => onQuickSettings({ tradeUsdPerPair: n })}
+          step="50"
+          suffix="$"
+        />
+        <NumField
+          id="quickLeverage"
+          label="Плечо"
+          value={settings.leverage}
+          onCommit={(n) => onQuickSettings({ leverage: n })}
+          step="1"
+          suffix="x"
+        />
+      </div>
+    </div>
   );
 }

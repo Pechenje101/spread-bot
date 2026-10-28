@@ -286,3 +286,22 @@ Work Log:
 Stage Summary:
 - Блокирующие P0 из ревью закрыты: Bybit больше не считает HTTP-accept = fill, закрытия идут с reduceOnly, частичные исполнения видны как partial и проходят reconciliation через positions API; ledger закрывается только по верифицированному flat обеих бирж; rollback требует независимого подтверждения; первая нога защищена price protection (worst-price + перерасчёт hedge-спреда)
 - Честные ограничения (не сделано из ревью, Этап 2-3): funding не прогнозируется (ручной буфер), ledger JSON а не SQLite, нет private user streams (fills поллингом), нет kill-switch команды/полной state machine — до реальных денег сверх минимальных нужно Этап 2/3 и testnet
+
+---
+Task ID: 7
+Agent: Z.ai (main)
+Task: Графическая оболочка — выбор монет (каталог), размер позиции + плечо, до 6 одновременных позиций (3 монеты × 2 ноги), аудит багов фронта.
+
+Work Log:
+- prisma/schema.prisma: BotSettings.leverage (Float, default 1) + BotSettings.maxOpenPairs (Int, default 3, паритет с maxConcurrentPairs CLI-бота); Position.leverage (плечо на момент открытия); db:push
+- engine.ts: глобальный лимит одновременных спред-пар в openPosition() и в auto-open тика (кап молчит в steady-state, чтобы не спамить тостами); маржа пары = 2×объём/плечо (pairMargin) — marginLocked и unrealizedPct теперь от залога позиции с ЕЁ плечом (не текущей настройкой); serializeSettings/updateSettings: leverage 1..25, maxOpenPairs 1..8; buildCliConfig: maxConcurrentPairs = s.maxOpenPairs (было Math.max(1, symbols.length)) + информационный leverage
+- api/symbols/route.ts (новый): каталог монет — пересечение перпетуалов пары бирж (aster/bybit/binance/bitget/okx/hyperliquid, публичные 24h-тикеры), сортировка по min(объём), кэш 10 мин, частичный отказ при падении одной биржи
+- symbols-dialog.tsx (новый): диалог «Каталог монет» — поиск по тикеру, объём 24ч, суточный % обеих бирж, добавление в один клик, «в списке»/disabled
+- num-field.tsx (новый): NumField с draft-or-external паттерном — фикс бага «прилипания к нулю» при стирании в числовых полях
+- settings-panel.tsx: кнопка каталога в watchlist; поля Плечо + Макс. одновременных пар с подсказкой «1 пара = лонг+шорт = 2 биржевые позиции → до 6 позиций (по 3 монетам)»; draft-синхронизация: серверные изменения применяются к панели при чистом черновике, при dirty — только mode (фикс рассинхрона quick-контрол ↔ панель)
+- monitor.tsx: блок «Размер / плечо» прямо в мониторе (объём ноги, плечо, маржа пары ≈ 2×объём/плечо; сохранение сразу); понятные тултипы кнопки открытия
+- terminal.tsx: quickSettings PUT /api/settings; мгновенный loadState() после ручного open/close И при расхождении account.openCount на тике (движок сам открыл/закрыл — UI узнаёт за тик, не за 15 с); liveOverlay PnL% от маржи с плечом позиции
+- positions-panel.tsx: строки «слоты пар: X/N · биржевых позиций: 2X/2N», в позиции «1000$ × 1x»
+- terminal-types.ts: leverage/maxOpenPairs в TerminalSettings, leverage в PositionRow, SymbolCatalogItem/Response
+
+QA (agent-browser): каталог загрузил 300 пар aster×bybit (DOOD/ERA в списке), поиск+добавление DOOD одним кликом; quick-плечо 5 → сервер 5 → панель 5, маржа $2000→$400; цикл открыть→авто-закрытие по сигналу (вход 0.086% < порога выхода 0.2% — корректно); глобальный лимит: maxOpenPairs=1 → вторая пара отклонена «Достигнут лимит…»; экспорт конфига: maxConcurrentPairs=3, leverage=1; мобильная вёрстка 390px ок; hydration-error на чистой загрузке отсутствует (был артефактом HMR); lint чист, 0 ошибок консоли, 0 500-х в dev.log. Демо-счёт сброшен после тестов, настройки восстановлены (exit 0.2, maxOpenPairs 3, leverage 1).

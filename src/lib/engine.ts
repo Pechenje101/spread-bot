@@ -63,6 +63,8 @@ export function serializeSettings(s: BotSettings) {
     entryThresholdPct: r6(s.entryThresholdPct),
     exitThresholdPct: r6(s.exitThresholdPct),
     tradeUsdPerPair: r6(s.tradeUsdPerPair),
+    leverage: r6(s.leverage),
+    maxOpenPairs: s.maxOpenPairs,
     slippageBufferPct: r6(s.slippageBufferPct),
     fundingBufferPct: r6(s.fundingBufferPct),
     stopLossWidenPct: r6(s.stopLossWidenPct),
@@ -83,6 +85,8 @@ export interface UpdateSettingsInput {
   entryThresholdPct?: number;
   exitThresholdPct?: number;
   tradeUsdPerPair?: number;
+  leverage?: number;
+  maxOpenPairs?: number;
   slippageBufferPct?: number;
   fundingBufferPct?: number;
   stopLossWidenPct?: number;
@@ -113,6 +117,10 @@ export async function updateSettings(patch: UpdateSettingsInput): Promise<BotSet
     data.exitThresholdPct = clampPos(patch.exitThresholdPct, 20);
   if (typeof patch.tradeUsdPerPair === "number")
     data.tradeUsdPerPair = Math.min(Math.max(patch.tradeUsdPerPair, 10), 10_000_000);
+  if (typeof patch.leverage === "number")
+    data.leverage = Math.min(Math.max(patch.leverage, 1), 25);
+  if (typeof patch.maxOpenPairs === "number")
+    data.maxOpenPairs = Math.round(Math.min(Math.max(patch.maxOpenPairs, 1), 8));
   if (typeof patch.slippageBufferPct === "number")
     data.slippageBufferPct = clampPos(patch.slippageBufferPct, 5);
   if (typeof patch.fundingBufferPct === "number")
@@ -127,6 +135,12 @@ export async function updateSettings(patch: UpdateSettingsInput): Promise<BotSet
   if (typeof patch.demoStartingBalanceUsdt === "number")
     data.demoStartingBalanceUsdt = Math.min(Math.max(patch.demoStartingBalanceUsdt, 10), 100_000_000);
   return db.botSettings.update({ where: { id: "main" }, data });
+}
+
+/** Маржа пары при плече L: обе ноги по tradeUsd, залог = 2×объём/L. */
+function pairMargin(tradeUsd: number, leverage: number): number {
+  const l = leverage > 0 ? leverage : 1;
+  return (2 * tradeUsd) / l;
 }
 
 // ── Demo account (derived from positions) ──────────────────────────────────
@@ -159,7 +173,7 @@ export async function computeAccount(
   });
   const open = await db.position.findMany({
     where: { mode: "demo", status: "open" },
-    select: { tradeUsd: true },
+    select: { tradeUsd: true, leverage: true },
   });
   let net = 0;
   let gross = 0;
@@ -175,9 +189,9 @@ export async function computeAccount(
     else losses += 1;
   }
   const balance = round6(s.demoStartingBalanceUsdt + net);
-  // маржа считается по ОБЪЁМУ КАЖДОЙ позиции, а не по текущей настройке:
-  // пользователь мог сменить tradeUsdPerPair при открытых позициях
-  const marginLocked = open.reduce((sum, p) => sum + 2 * (p.tradeUsd ?? 0), 0);
+  // маржа считается по ОБЪЁМУ И ПЛЕЧУ КАЖДОЙ позиции, а не по текущим настройкам:
+  // пользователь мог сменить tradeUsdPerPair/leverage при открытых позициях
+  const marginLocked = open.reduce((sum, p) => sum + pairMargin(p.tradeUsd ?? 0, p.leverage ?? 1), 0);
   const freeMargin = round6(balance - marginLocked);
   return {
     startingBalanceUsdt: s.demoStartingBalanceUsdt,
@@ -323,6 +337,15 @@ export async function openPosition(
     });
     if (existing) return { ok: false, reason: `Позиция по ${base} уже открыта` };
 
+    // глобальный лимит одновременных спред-пар (1 пара = лонг + шорт = 2 биржевые
+    // позиции); на каждую монету не более одной пары — паритет с CLI-ботом
+    const openPairs = await db.position.count({ where: { mode: "demo", status: "open" } });
+    if (openPairs >= s.maxOpenPairs)
+      return {
+        ok: false,
+        reason: `Достигнут лимит одновременных пар (${openPairs}/${s.maxOpenPairs} = ${openPairs * 2} биржевых позиций) — закройте часть или поднимите лимит в настройках`,
+      };
+
     const venues: [VenueId, VenueId] = [s.venueA as VenueId, s.venueB as VenueId];
     const { a, b, errors } = await fetchBooksAuto(venues, base);
     if (!a || !b)
@@ -353,6 +376,7 @@ export async function openPosition(
         venueShort: sig.longVenue === "a" ? s.venueB : s.venueA,
         qtyBase: sig.qtyBaseTarget,
         tradeUsd: s.tradeUsdPerPair,
+        leverage: s.leverage,
         entryLongPrice: sig.longEntryPrice,
         entryShortPrice: sig.shortEntryPrice,
         entrySpreadPct: sig.grossEntrySpreadPct,
@@ -606,6 +630,8 @@ export async function tick(activeSymbol?: string): Promise<TickResult> {
           exit.exitSpreadPct >= pos.entrySpreadPct + s.stopLossWidenPct;
         const holdHit = s.maxHoldMinutes > 0 && holdMinutes >= s.maxHoldMinutes;
         const exitNow = exit.exitSpreadPct <= s.exitThresholdPct;
+        // PnL% считаем от ЗАЛОГА позиции (объём×2 / плечо позиции, не текущее)
+        const posMargin = Math.max(1e-9, pairMargin(pos.tradeUsd, pos.leverage));
         snap.position = {
           id: pos.id,
           openedAt: pos.openedAt.toISOString(),
@@ -613,7 +639,7 @@ export async function tick(activeSymbol?: string): Promise<TickResult> {
           entrySpreadPct: pos.entrySpreadPct,
           entryNetEdgePct: pos.entryNetEdgePct,
           unrealizedPnlUsd: unrl,
-          unrealizedPct: round6((unrl / Math.max(1, pos.tradeUsd * 2)) * 100),
+          unrealizedPct: round6((unrl / posMargin) * 100),
           exitSpreadPct: exit.exitSpreadPct,
           exit: exitNow || stopHit || holdHit,
           longExitPrice: exit.longExitPrice,
@@ -642,6 +668,12 @@ export async function tick(activeSymbol?: string): Promise<TickResult> {
       where: { mode: "demo", status: "open", symbol: base },
     });
     if (s.mode === "demo" && s.autoTrade && !stillOpen && snap.entry) {
+      // глобальный кап пар: если заняты все слоты — молча пропускаем
+      // (steady-state, а не событие: сообщение спамило бы каждый тик)
+      const openPairsNow = await db.position.count({ where: { mode: "demo", status: "open" } });
+      if (openPairsNow >= s.maxOpenPairs) {
+        // no-op: слотов нет
+      } else {
       let cooldownLeftSec = 0;
       if (s.reentryCooldownSec > 0) {
         const lastEmergency = await db.position.findFirst({
@@ -669,6 +701,7 @@ export async function tick(activeSymbol?: string): Promise<TickResult> {
         } else if (res.reason) {
           snap.action = `Сигнал есть, но открытие отклонено: ${res.reason}`;
         }
+      }
       }
     }
 
@@ -732,7 +765,10 @@ export async function buildCliConfig(): Promise<Record<string, unknown>> {
       entryThresholdPct: s.entryThresholdPct,
       exitThresholdPct: s.exitThresholdPct,
       tradeUsdPerPair: s.tradeUsdPerPair,
-      maxConcurrentPairs: Math.max(1, symbols.length),
+      // плечо носит информационный характер: маржу/плечо на бирже задаёт аккаунт;
+      // CLI-бот игнорирует незнакомые ключи конфига
+      leverage: s.leverage,
+      maxConcurrentPairs: Math.max(1, s.maxOpenPairs),
       takerFeePct: { [s.venueA]: s.feeA, [s.venueB]: s.feeB },
       slippageBufferPct: s.slippageBufferPct,
       fundingBufferPct: s.fundingBufferPct,

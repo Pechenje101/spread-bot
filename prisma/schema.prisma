@@ -25,6 +25,11 @@ model BotSettings {
   exitThresholdPct  Float @default(0.2)
   // объём на пару в USDT (на каждую ногу), как tradeUsdPerPair
   tradeUsdPerPair   Float @default(1000)
+  // плечо позиций (влияет на требуемую маржу = 2×объём/плечо; PnL не меняет)
+  leverage          Float @default(1)
+  // сколько спред-пар может быть открыто одновременно (1 пара = 2 биржевые позиции);
+  // на каждую монету не более одной пары — паритет с maxConcurrentPairs CLI-бота
+  maxOpenPairs      Int   @default(3)
   // буферы
   slippageBufferPct Float @default(0.05)
   fundingBufferPct  Float @default(0.0)
@@ -50,6 +55,8 @@ model Position {
   venueShort     String
   qtyBase        Float
   tradeUsd       Float
+  // плечо, с которым открыта пара (для маржи и PnL% от маржи)
+  leverage       Float   @default(1)
   entryLongPrice  Float
   entryShortPrice Float
   entrySpreadPct  Float   // gross entry spread, %

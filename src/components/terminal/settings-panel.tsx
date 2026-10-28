@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -19,6 +19,10 @@ import { Loader2, Plus, Save, X } from "lucide-react";
 import { toast } from "sonner";
 import type { SymbolSnapshot, TerminalSettings } from "@/lib/terminal-types";
 import { VENUES, VENUE_IDS, type VenueId } from "@/lib/venues";
+import { SymbolsDialog } from "./symbols-dialog";
+import { NumField } from "./num-field";
+
+const MAX_SYMBOLS = 8;
 
 interface SettingsPanelProps {
   settings: TerminalSettings | undefined;
@@ -27,6 +31,8 @@ interface SettingsPanelProps {
   onSelectSymbol: (s: string) => void;
   onSaved: () => void;
 }
+
+/** Числовое поле с локальным текстовым буфером — см. num-field.tsx. */
 
 export function SettingsPanel({
   settings,
@@ -38,18 +44,29 @@ export function SettingsPanel({
   const [draft, setDraft] = useState<TerminalSettings | null>(null);
   const [newSymbol, setNewSymbol] = useState("");
   const [saving, setSaving] = useState(false);
+  // пользователь правил поля панели и ещё не жмякнул «Сохранить» —
+  // пока dirty, серверные изменения НЕ затирают локальный черновик
+  const dirtyRef = useRef(false);
 
   useEffect(() => {
     if (settings && !draft) setDraft({ ...settings });
   }, [settings, draft]);
 
-  // mode переключается вне панели (кнопки ДЕМО/РЕАЛ в шапке): подтягиваем в draft,
-  // иначе полное сохранение молча откатило бы режим к устаревшему значению
+  // серверные настройки изменились ВНЕ панели (quick-контрол в мониторе,
+  // другой таб): при чистом черновике следуем за сервером целиком,
+  // при dirty подтягиваем только mode (иначе полное сохранение молча
+  // откатило бы режим/правки к устаревшим значениям)
   useEffect(() => {
-    if (settings && draft && settings.mode !== draft.mode) {
-      setDraft((prev) => (prev ? { ...prev, mode: settings.mode } : prev));
-    }
-  }, [settings, draft]);
+    if (!settings) return;
+    const incoming = settings;
+    setDraft((prev) => {
+      if (!prev) return { ...incoming };
+      if (dirtyRef.current) {
+        return prev.mode === incoming.mode ? prev : { ...prev, mode: incoming.mode };
+      }
+      return JSON.stringify(prev) === JSON.stringify(incoming) ? prev : { ...incoming };
+    });
+  }, [settings]);
 
   if (!draft) {
     return (
@@ -63,7 +80,10 @@ export function SettingsPanel({
     );
   }
 
-  const set = (patch: Partial<TerminalSettings>) => setDraft({ ...draft, ...patch });
+  const set = (patch: Partial<TerminalSettings>) => {
+    dirtyRef.current = true;
+    setDraft({ ...draft, ...patch });
+  };
 
   const save = async (patch?: Partial<TerminalSettings>) => {
     setSaving(true);
@@ -76,6 +96,7 @@ export function SettingsPanel({
       });
       const j = await res.json();
       if (!res.ok || !j.ok) throw new Error(j.error ?? "не сохранено");
+      dirtyRef.current = false; // сервер теперь = черновику
       setDraft((prev) => (prev ? { ...prev, ...(patch ?? j.settings) } : prev));
       toast.success("Настройки сохранены");
       onSaved();
@@ -86,8 +107,8 @@ export function SettingsPanel({
     }
   };
 
-  const addSymbol = async () => {
-    const s = newSymbol.toUpperCase().replace(/USDT$|USDC$|PERP$/, "").trim();
+  const addSymbol = async (raw?: string) => {
+    const s = (raw ?? newSymbol).toUpperCase().replace(/USDT$|USDC$|PERP$/, "").trim();
     if (!/^[A-Z0-9]{1,12}$/.test(s)) {
       toast.error("Тикер: только латиница/цифры, например SOL или ERA");
       return;
@@ -97,8 +118,8 @@ export function SettingsPanel({
       setNewSymbol("");
       return;
     }
-    if (draft.symbols.length >= 8) {
-      toast.error("Максимум 8 монет в списке");
+    if (draft.symbols.length >= MAX_SYMBOLS) {
+      toast.error(`Максимум ${MAX_SYMBOLS} монет в списке`);
       return;
     }
     setNewSymbol("");
@@ -108,36 +129,6 @@ export function SettingsPanel({
   const removeSymbol = async (s: string) => {
     await save({ symbols: draft.symbols.filter((x) => x !== s) });
   };
-
-  const numField = (
-    label: string,
-    key: keyof TerminalSettings,
-    step: string,
-    hint?: string,
-    suffix?: string
-  ) => (
-    <div className="space-y-1">
-      <Label htmlFor={key} className="text-xs text-muted-foreground">
-        {label}
-      </Label>
-      <div className="relative">
-        <Input
-          id={key}
-          type="number"
-          step={step}
-          className="num pr-9 h-8"
-          value={String(draft[key] ?? "")}
-          onChange={(e) => set({ [key]: parseFloat(e.target.value) || 0 } as Partial<TerminalSettings>)}
-        />
-        {suffix ? (
-          <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-xs text-muted-foreground">
-            {suffix}
-          </span>
-        ) : null}
-      </div>
-      {hint ? <p className="text-[11px] text-muted-foreground leading-tight">{hint}</p> : null}
-    </div>
-  );
 
   const venueSelect = (key: "venueA" | "venueB", label: string) => (
     <div className="space-y-1">
@@ -163,6 +154,9 @@ export function SettingsPanel({
       </Select>
     </div>
   );
+
+  const marginPerPair = (2 * draft.tradeUsdPerPair) / Math.max(1, draft.leverage);
+  const maxLegs = draft.maxOpenPairs * 2;
 
   return (
     <div className="flex flex-col gap-4">
@@ -213,12 +207,13 @@ export function SettingsPanel({
               onKeyDown={(e) => e.key === "Enter" && addSymbol()}
               className="h-8 text-xs uppercase"
             />
-            <Button size="sm" variant="secondary" className="h-8 px-2.5" onClick={addSymbol}>
+            <Button size="sm" variant="secondary" className="h-8 px-2.5" onClick={() => addSymbol()}>
               <Plus className="h-3.5 w-3.5" />
             </Button>
           </div>
+          <SymbolsDialog settings={settings} onAdd={(s) => addSymbol(s)} />
           <p className="text-[11px] text-muted-foreground">
-            Любые монеты перпетуалов — бот сканирует все за цикл. До 8 штук.
+            Торговля — по одной паре на монету, одновременно не более {draft.maxOpenPairs} пар. Остальные монеты списка просто мониторятся.
           </p>
         </CardContent>
       </Card>
@@ -234,8 +229,8 @@ export function SettingsPanel({
             {venueSelect("venueB", "Биржа B")}
           </div>
           <div className="grid grid-cols-2 gap-2">
-            {numField("Taker A, %", "feeA", "0.005", undefined, "%")}
-            {numField("Taker B, %", "feeB", "0.005", undefined, "%")}
+            <NumField id="feeA" label="Taker A, %" value={draft.feeA} onCommit={(n) => set({ feeA: n })} step="0.005" suffix="%" />
+            <NumField id="feeB" label="Taker B, %" value={draft.feeB} onCommit={(n) => set({ feeB: n })} step="0.005" suffix="%" />
           </div>
           <p className="text-[11px] text-muted-foreground">
             Комиссия подставится из дефолта при смене биржи — поправьте под свой уровень аккаунта.
@@ -250,25 +245,38 @@ export function SettingsPanel({
         </CardHeader>
         <CardContent className="space-y-3">
           <div className="grid grid-cols-2 gap-2">
-            {numField("Порог входа", "entryThresholdPct", "0.05", "net_edge ≥ порога", "%")}
-            {numField("Порог выхода", "exitThresholdPct", "0.05", "спред сошёлся до…", "%")}
-          </div>
-          {numField("Объём на пару ($ на ногу)", "tradeUsdPerPair", "50", "Маржа 1x: нужно 2× объёма", "$")}
-          <div className="grid grid-cols-2 gap-2">
-            {numField("Слиппедж-буфер", "slippageBufferPct", "0.01", undefined, "%")}
-            {numField("Funding-буфер", "fundingBufferPct", "0.01", undefined, "%")}
+            <NumField id="entryThresholdPct" label="Порог входа" value={draft.entryThresholdPct} onCommit={(n) => set({ entryThresholdPct: n })} step="0.05" hint="net_edge ≥ порога" suffix="%" />
+            <NumField id="exitThresholdPct" label="Порог выхода" value={draft.exitThresholdPct} onCommit={(n) => set({ exitThresholdPct: n })} step="0.05" hint="спред сошёлся до…" suffix="%" />
           </div>
           <div className="grid grid-cols-2 gap-2">
-            {numField("Стоп-лосс (шире входа)", "stopLossWidenPct", "0.1", "0 = выкл.", "%")}
-            {numField("Макс. удержание", "maxHoldMinutes", "10", "0 = без лимита", "мин")}
+            <NumField id="tradeUsdPerPair" label="Объём на пару" value={draft.tradeUsdPerPair} onCommit={(n) => set({ tradeUsdPerPair: n })} step="50" hint={`на каждую ногу · маржа ≈ $${marginPerPair.toLocaleString("ru-RU", { maximumFractionDigits: 0 })}`} suffix="$" />
+            <NumField id="leverage" label="Плечо" value={draft.leverage} onCommit={(n) => set({ leverage: n })} step="1" hint="влияет на маржу и PnL% от залога" suffix="x" />
           </div>
-          {numField(
-            "Кулдаун ре-входа",
-            "reentryCooldownSec",
-            "30",
-            "Пауза перед повторным входом после стоп-лосса/лимита удержания; 0 = выкл.",
-            "с"
-          )}
+          <NumField
+            id="maxOpenPairs"
+            label="Макс. одновременных пар"
+            value={draft.maxOpenPairs}
+            onCommit={(n) => set({ maxOpenPairs: Math.round(n) })}
+            step="1"
+            hint={`1 пара = лонг + шорт = 2 биржевые позиции → сейчас до ${maxLegs} позиций (по ${draft.maxOpenPairs} монетам)`}
+          />
+          <div className="grid grid-cols-2 gap-2">
+            <NumField id="slippageBufferPct" label="Слиппедж-буфер" value={draft.slippageBufferPct} onCommit={(n) => set({ slippageBufferPct: n })} step="0.01" suffix="%" />
+            <NumField id="fundingBufferPct" label="Funding-буфер" value={draft.fundingBufferPct} onCommit={(n) => set({ fundingBufferPct: n })} step="0.01" suffix="%" />
+          </div>
+          <div className="grid grid-cols-2 gap-2">
+            <NumField id="stopLossWidenPct" label="Стоп-лосс (шире входа)" value={draft.stopLossWidenPct} onCommit={(n) => set({ stopLossWidenPct: n })} step="0.1" hint="0 = выкл." suffix="%" />
+            <NumField id="maxHoldMinutes" label="Макс. удержание" value={draft.maxHoldMinutes} onCommit={(n) => set({ maxHoldMinutes: n })} step="10" hint="0 = без лимита" suffix="мин" />
+          </div>
+          <NumField
+            id="reentryCooldownSec"
+            label="Кулдаун ре-входа"
+            value={draft.reentryCooldownSec}
+            onCommit={(n) => set({ reentryCooldownSec: n })}
+            step="30"
+            hint="Пауза перед повторным входом после стоп-лосса/лимита удержания; 0 = выкл."
+            suffix="с"
+          />
           <div className="flex items-center justify-between rounded-md border border-border px-3 py-2">
             <div>
               <p className="text-xs font-medium">Авто-торговля (demo)</p>
@@ -276,7 +284,7 @@ export function SettingsPanel({
             </div>
             <Switch checked={draft.autoTrade} onCheckedChange={(v) => set({ autoTrade: v })} />
           </div>
-          {numField("Стартовый демо-баланс", "demoStartingBalanceUsdt", "100", "Применяется к балансу счёта", "$")}
+          <NumField id="demoStartingBalanceUsdt" label="Стартовый демо-баланс" value={draft.demoStartingBalanceUsdt} onCommit={(n) => set({ demoStartingBalanceUsdt: n })} step="100" hint="Применяется к балансу счёта" suffix="$" />
 
           <Separator />
           <Button className="w-full" onClick={() => save()} disabled={saving}>

@@ -76,6 +76,8 @@ export interface TerminalSettings {
   entryThresholdPct: number;
   exitThresholdPct: number;
   tradeUsdPerPair: number;
+  leverage: number;
+  maxOpenPairs: number;
   slippageBufferPct: number;
   fundingBufferPct: number;
   stopLossWidenPct: number;
@@ -101,6 +103,7 @@ export interface PositionRow {
   venueShort: string;
   qtyBase: number;
   tradeUsd: number;
+  leverage: number;
   entryLongPrice: number;
   entryShortPrice: number;
   entrySpreadPct: number;
@@ -138,6 +141,24 @@ export interface StateResponse {
   openPositions: PositionRow[];
   closedPositions: PositionRow[];
   samples: SpreadSampleRow[];
+}
+
+/* ── каталог монет для выбора (24h объёмы по паре бирж) ── */
+
+export interface SymbolCatalogItem {
+  base: string;
+  volUsd: number; // min(24h объём) по двум биржам, USDT
+  chgA: number | null; // 24h изменение цены, %
+  chgB: number | null;
+}
+
+export interface SymbolCatalogResponse {
+  ok: boolean;
+  reason?: string;
+  venueA: string;
+  venueB: string;
+  items: SymbolCatalogItem[];
+  cached?: boolean;
 }
 
 /* ── credential status (read-only bridge, значения секретов не покидают машину) ── */

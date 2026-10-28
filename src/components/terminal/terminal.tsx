@@ -62,8 +62,10 @@ export function Terminal() {
   const activeSymbolRef = useRef("");
   const busyRef = useRef(false);
   const seenActions = useRef<Set<string>>(new Set());
+  const openCountRef = useRef(0);
 
   activeSymbolRef.current = activeSymbol;
+  openCountRef.current = openPositions.length;
 
   // ── live WS quotes (quotes-ws mini-service) ──
   const liveVenues = useMemo(
@@ -156,6 +158,8 @@ export function Terminal() {
             exit.exitSpreadPct >= row.entrySpreadPct + settings.stopLossWidenPct;
           const holdHit = settings.maxHoldMinutes > 0 && holdMinutes >= settings.maxHoldMinutes;
           const exitNow = exit.exitSpreadPct <= settings.exitThresholdPct;
+          // PnL% от залога позиции с её плечом (паритет с engine.tick)
+          const posMargin = Math.max(1e-9, (2 * row.tradeUsd) / Math.max(1, row.leverage || 1));
           snap.position = {
             id: row.id,
             openedAt: row.openedAt,
@@ -163,7 +167,7 @@ export function Terminal() {
             entrySpreadPct: row.entrySpreadPct,
             entryNetEdgePct: row.entryNetEdgePct,
             unrealizedPnlUsd: unrl,
-            unrealizedPct: Math.round((unrl / Math.max(1, row.tradeUsd * 2)) * 1e6) / 1e6,
+            unrealizedPct: Math.round((unrl / posMargin) * 1e6) / 1e6,
             exitSpreadPct: exit.exitSpreadPct,
             exit: exitNow || stopHit || holdHit,
             longExitPrice: exit.longExitPrice,
@@ -286,6 +290,13 @@ export function Terminal() {
         setSnapshots(j.snapshots);
         setAccount(j.account);
         setLastTickMs(j.serverTimeMs);
+
+        // движок сам открыл/закрыл позицию на тике → сразу подтягиваем список
+        // позиций и счёт, не дожидаясь 15-секундного refresh
+        if (j.account.openCount !== openCountRef.current) {
+          openCountRef.current = j.account.openCount;
+          void loadState();
+        }
 
         // живые точки: активный график + истории скринера по ВСЕМ монетам
         const sym = activeSymbolRef.current || j.settings.symbols[0];
@@ -439,6 +450,7 @@ export function Terminal() {
       if (j.ok) {
         toast.success(`${sym}: спред открыт (2 ноги, VWAP по стакану)`);
         if (j.warning) toast.warning(j.warning);
+        void loadState(); // сразу обновить список позиций/счёт, не ждать 15 с
       } else {
         toast.error(j.reason ?? "Не удалось открыть");
       }
@@ -467,6 +479,7 @@ export function Terminal() {
       if (j.ok) {
         toast.success("Спред закрыт, цикл записан в историю");
         if (j.warning) toast.warning(j.warning);
+        void loadState(); // сразу убрать позицию из открытых
       } else {
         toast.error(j.reason ?? "Не удалось закрыть");
       }
@@ -475,6 +488,23 @@ export function Terminal() {
     } finally {
       setBusyCloseId(null);
       setBusyClose(false);
+    }
+  };
+
+  // быстрое изменение объёма/плеча из монитора — сохраняется сразу
+  const quickSettings = async (patch: { tradeUsdPerPair?: number; leverage?: number }) => {
+    try {
+      const res = await fetch("/api/settings", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(patch),
+      });
+      const j = await res.json();
+      if (!res.ok || !j.ok) throw new Error(j.error ?? "не сохранено");
+      setSettings(j.settings);
+      toast.success("Размер/плечо применены");
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Не удалось применить");
     }
   };
 
@@ -656,6 +686,7 @@ export function Terminal() {
               pollMs={pollMs}
               onPollMsChange={setPollMs}
               wsFeedAgeMs={wsFeedAgeMs}
+              onQuickSettings={quickSettings}
             />
             <ScreenerPanel
               settings={settings ?? undefined}
@@ -672,6 +703,7 @@ export function Terminal() {
               closedPositions={closedPositions}
               snapshots={mergedSnapshots}
               busyCloseId={busyCloseId}
+              maxOpenPairs={settings?.maxOpenPairs}
               onClose={(id) => closeSpread(id)}
               onSelectSymbol={selectSymbol}
             />

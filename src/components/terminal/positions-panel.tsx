@@ -18,6 +18,7 @@ interface PositionsPanelProps {
   closedPositions: PositionRow[];
   snapshots: SymbolSnapshot[];
   busyCloseId: string | null;
+  maxOpenPairs?: number;
   onClose: (id: string) => void;
   onSelectSymbol: (s: string) => void;
 }
@@ -35,6 +36,7 @@ export function PositionsPanel({
   closedPositions,
   snapshots,
   busyCloseId,
+  maxOpenPairs,
   onClose,
   onSelectSymbol,
 }: PositionsPanelProps) {
@@ -112,6 +114,11 @@ export function PositionsPanel({
               <Badge variant="secondary" className="ml-1 num">{openPositions.length}</Badge>
             ) : null}
           </CardTitle>
+          {maxOpenPairs ? (
+            <p className="text-[11px] text-muted-foreground mt-0.5">
+              слоты пар: {openPositions.length}/{maxOpenPairs} · биржевых позиций: {openPositions.length * 2}/{maxOpenPairs * 2} (1 пара = лонг + шорт)
+            </p>
+          ) : null}
         </CardHeader>
         <CardContent className="space-y-2">
           {openPositions.length === 0 ? (
@@ -149,7 +156,7 @@ export function PositionsPanel({
                   <p className="text-[11px] text-muted-foreground">
                     <span className="text-emerald-400">лонг {p.venueLong}</span> @ {fmtPx(p.entryLongPrice)} ·{" "}
                     <span className="text-rose-400">шорт {p.venueShort}</span> @ {fmtPx(p.entryShortPrice)} ·{" "}
-                    {fmtQty(p.qtyBase)} шт · вход {fmtPct(p.entrySpreadPct)}
+                    {fmtQty(p.qtyBase)} шт · {p.tradeUsd}$ × {p.leverage ? `${p.leverage}x` : "1x"} · вход {fmtPct(p.entrySpreadPct)}
                   </p>
                   <div className="flex items-center justify-between text-xs">
                     <span className="text-muted-foreground">
