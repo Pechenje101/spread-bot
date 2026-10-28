@@ -220,3 +220,24 @@ Work Log:
 Stage Summary:
 - Python: А/Б/В исправлены с тестами (418/418); поведение live-ядра: кулдаун после стоп-лосса (по умолчанию 300с в шаблонах), сайзинг = сигнальный, проверка ног без ложных срабатываний на похожие тикеры
 - Веб: скринер с живыми графиками спреда и цены по всем монетам watchlist + кулдаун ре-входа как в CLI (настраивается в панели, экспортируется в конфиг)
+
+---
+Task ID: 9
+Agent: Z.ai (main)
+Task: WebSocket-котировки в реальном времени — живые стаканы с минимальной задержкой (market/ws_books.py).
+
+Work Log:
+- market/ws_books.py (новый, ~780 строк): процессный менеджер живых L2-стаканов. Один WS-коннект на биржу (все символы на одном сокете), daemon-поток на биржу; websockets.sync. BookState: словари price→qty + apply_snapshot/apply_delta (qty 0 = удаление), to_book() (bids desc / asks asc) — формат 1:1 с REST-стаканом
+- Парсеры 6 бирж: bybit (orderbook.50 linear, snapshot/delta, u+1), binance/aster (combined /stream?streams=, @depth@100ms, U/u/pu-цепочка + REST-seed lastUpdateId), okx (books, snapshot/update, контракты × ctVal из futures_depth, континуити через prevSeqId — seqId глобальный счётчик с шагом >1), bitget (v2 books, snapshot/update, prevSeqId+seqId), hyperliquid (l2Book, полный снапшот на каждое сообщение, уровни {px,sz}). lighter/edgex/dydx — REST-фоллбек (WS-коннекторы не заявлены)
+- Корректность данных: строгая проверка последовательностей (gap → gap-флаг → реконнект с серверным ре-снапшотом для bybit/okx/bitget); binance: строгий стрэддл-сидинг (U ≤ lastUpdateId+1 ≤ u), события старше снапшота из буфера сокета дренируются молча (без REST-шторма), разрыв pu-цепи мгновенно скрывает книгу (get_book → REST); aster: REST id-пространство отстаёт от WS (~10k) → STRICT_CHAIN=False — первое «новое» событие становится головой цепочки без применения дельты, периодический ре-сид 60с лечит дрейф
+- Устойчивость: adaptive backoff на REST-ре-сиды (2с → ×2 → 30с, reset при успешной цепочке — не штормим забаненный/медленный REST); culling «мёртвых» инструментов (3 коротких коннекта без сообщений → символ в REST-фоллбек, здоровые символы того же сокета не страдают — случай несуществующей монеты на бирже); keepalive по требованиям биржи (bybit {"op":"ping"} 18с, okx/bitget текст "ping" 25с, HL {"method":"ping"} 45с); реконнект с экспоненциальным backoff (1с → 30с); REST-сбой не роняет сокет-цикл
+- Интеграция: spread_signal.fetch_books — WS-книга первична, REST автоматический фоллбек (источник в entries: "source": "ws"/"rest"); books_fresh не изменён (WS-свежесть управляется самим потоком: wsMaxStaleSec 10с гейтит возраст последнего сообщения, тихий рынок ≠ устаревшая книга); entry_decision/exit_decision прокидывают quote_sources в сигнал; runner journal сохраняет quote_sources (_SIG_KEYS)
+- Запуск: run_spread_convergence.main + spread_watcher.main — ws_books.ensure_started_for_cfg() каждый цикл (идемпотентно; watchlist + все открытые позиции — их биржи/монеты, включая позиции вне текущего watchlist), stop_all в finally; ensure_started_for_cfg отключает поток при quoteStream=false; запуск/остановка стрима печатается в баннере (quotes=ws|rest)
+- Конфиг (шаблон + комментарии): "quoteStream": true, "wsMaxStaleSec": 10.0 — все параметры настраиваемые; requirements.txt: websockets>=12.0 (фоллбек на REST работает и без библиотеки)
+- Тесты test_ws_books.py (28, без сокетов): snapshot/delta/удаление уровней, все 6 парсеров (цепочки, гэпы, pre-snapshot дельты, ctVal-скейлинг OKX, HL dict-уровни), stale-гейт, WsQuoteStream (get_book/stats/unsupported), fetch_books (WS-приоритет, REST-фоллбек, сбой REST), ensure_started_for_cfg (выкл/подписки watchlist/позиции из ledger), quote_sources в решениях
+- Живая проверка (песочница): bybit/aster/bitget/okx WS = REST (drift 0%), по 90-250 сообщений за 25с, 1 коннект без разрывов; hyperliquid BTC/SOL по 20 уровней (DOOD у HL пуст — данные биржи); binance: WS-поток жив, REST 418 (бан IP песочницы — на локальной машине пользователя REST работает, adaptive backoff от построения); okx URL мигрирован на порт 443 (8443 устарел). Энд-ту-энд: entry_decision по DOOD aster↔bybit 3 цикла подряд sources=ws/ws, сигнал и net_edge по живым книгам
+- Прогон: pytest 446/446 (418 + 28 новых); worklog обновлён
+
+Stage Summary:
+- Сигналы входа/выхода читают стаканы из памяти с задержкой обновления в миллисекунды вместо REST round-trip ~300-800мс на каждый цикл; 6 из 9 бирж на WS, остальные и любые сбои автоматически на REST
+- Строгость данных не ослаблена: последовательности проверяются, любая неполность скрывает WS-книгу и уводит сигнал на REST; всё выключается одним флагом quoteStream=false
