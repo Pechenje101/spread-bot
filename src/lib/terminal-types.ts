@@ -159,6 +159,8 @@ export interface SymbolCatalogResponse {
   venueB: string;
   items: SymbolCatalogItem[];
   cached?: boolean;
+  /** true when one venue's catalog failed — the list may be incomplete */
+  partial?: boolean;
 }
 
 /* ── credential status (read-only bridge, значения секретов не покидают машину) ── */

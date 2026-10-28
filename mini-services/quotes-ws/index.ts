@@ -26,6 +26,12 @@ const TOP_LEVELS = 50; // payload cap per side (parity with REST limit=50)
 const streams = new Map<VenueId, VenueStream>();
 const refCounts = new Map<string, number>(); // "venue|base" → subscribers
 
+/** One shared normalizer for subscribe/unsubscribe/HTTP — a mismatch here
+ * leaks refcounts and keeps dead streams alive (review §7.3: ERAUSDT vs ERA). */
+function normalizeBase(raw: string): string {
+  return String(raw).toUpperCase().replace(/USDT$|USDC$|PERP$/, "").trim();
+}
+
 function streamFor(venue: VenueId): VenueStream | null {
   if (!WS_VENUES.includes(venue)) return null;
   let s = streams.get(venue);
@@ -43,7 +49,7 @@ function subscribe(venues: string[], bases: string[]): void {
     if (!s) continue;
     const fresh: string[] = [];
     for (const bRaw of bases) {
-      const base = String(bRaw).toUpperCase().replace(/USDT$|USDC$|PERP$/, "").trim();
+      const base = normalizeBase(bRaw);
       if (!/^[A-Z0-9]{1,12}$/.test(base)) continue;
       const key = `${v}|${base}`;
       refCounts.set(key, (refCounts.get(key) ?? 0) + 1);
@@ -61,7 +67,7 @@ function unsubscribe(venues: string[], bases: string[]): void {
     const v = String(vRaw).toLowerCase() as VenueId;
     const s = streams.get(v);
     for (const bRaw of bases) {
-      const base = String(bRaw).toUpperCase();
+      const base = normalizeBase(bRaw);
       const key = `${v}|${base}`;
       const n = (refCounts.get(key) ?? 0) - 1;
       if (n > 0) {
@@ -82,7 +88,7 @@ function ensureStreams(venues: string[], bases: string[]): void {
     if (!s) continue;
     const fresh: string[] = [];
     for (const bRaw of bases) {
-      const base = String(bRaw).toUpperCase().replace(/USDT$|USDC$|PERP$/, "").trim();
+      const base = normalizeBase(bRaw);
       if (!/^[A-Z0-9]{1,12}$/.test(base)) continue;
       fresh.push(base);
     }
@@ -106,15 +112,22 @@ const httpApi = createServer((req, res) => {
     return;
   }
   if (url.pathname === "/books") {
+    // Request caps (review §7.2): the engine needs a handful of books, not
+    // an unbounded scan. Oversized requests are refused cheaply.
     const venues = (url.searchParams.get("venues") ?? "").split(",").filter(Boolean);
     const bases = (url.searchParams.get("bases") ?? "").split(",").filter(Boolean);
+    if (venues.length > 8 || bases.length > 64) {
+      res.writeHead(400, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: false, error: "too many venues/bases (max 8x64)" }));
+      return;
+    }
     if (url.searchParams.get("ensure") === "1") ensureStreams(venues, bases);
     const books: Record<string, LiveBook | null> = {};
     for (const vRaw of venues) {
       const v = vRaw.toLowerCase() as VenueId;
       const s = streams.get(v);
       for (const bRaw of bases) {
-        const base = bRaw.toUpperCase();
+        const base = normalizeBase(bRaw);
         const book = s?.getBook(base, HTTP_MAX_AGE_MS) ?? null;
         if (book) {
           books[`${v}|${base}`] = {
@@ -218,8 +231,10 @@ setInterval(() => {
   io.emit("status", { venues: statusSnapshot(), ts: Date.now() });
 }, 3_000);
 
-httpApi.listen(HTTP_PORT, () => {
-  console.log(`[quotes-ws] HTTP books api on :${HTTP_PORT} (/books, /health)`);
+httpApi.listen(HTTP_PORT, "127.0.0.1", () => {
+  // Loopback bind (review §7.2): the HTTP face is server-to-server (the
+  // Next.js engine on the same host) and must never be exposed directly.
+  console.log(`[quotes-ws] HTTP books api on 127.0.0.1:${HTTP_PORT} (/books, /health)`);
 });
 
 wsServer.listen(PORT, () => {

@@ -368,6 +368,7 @@ export async function openPosition(
       return { ok: false, reason: "Глубины стакана не хватает на полный объём (fillable < target)" };
 
     const fees = openFeesUsd(s, sig.longVenue, sig.qtyBaseTarget, sig.longEntryPrice, sig.shortEntryPrice);
+    const forcedShortfall = Boolean(opts.force) && sig.depthShortfall;
     const pos = await db.position.create({
       data: {
         mode: "demo",
@@ -389,7 +390,14 @@ export async function openPosition(
     return {
       ok: true,
       positionId: pos.id,
-      warning: acc.freeMarginUsdt < 0 ? "Свободная маржа демо-счёта ушла в минус — нереалистичная настройка объёма" : undefined,
+      warning: [
+        forcedShortfall
+          ? `ПРИНУДИТЕЛЬНОЕ открытие при нехватке глубины стакана (fillable < target): в live такой объём исполнился бы частично и хуже расчётного — результат нереалистичен`
+          : "",
+        acc.freeMarginUsdt < 0
+          ? "Свободная маржа демо-счёта ушла в минус — нереалистичная настройка объёма"
+          : "",
+      ].filter(Boolean).join(" · ") || undefined,
     };
   });
 }

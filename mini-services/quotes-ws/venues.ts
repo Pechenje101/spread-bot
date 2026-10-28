@@ -147,7 +147,7 @@ class BookState {
 
 // ── OKX contract size (ctVal) cache ─────────────────────────────────────────
 const okxCtVal = new Map<string, number>();
-let okxCtValFetched = new Map<string, number>();
+let okxCtValFetched = new Map<string, Promise<number>>();
 
 async function fetchOkxCtVal(instId: string): Promise<number> {
   const hit = okxCtVal.get(instId);
