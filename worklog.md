@@ -1,4 +1,27 @@
 ---
+Task ID: 2
+Agent: Z.ai (main)
+Task: Взять counterfactual5/funding-arb за основу и создать бота spread-стратегии (вход при расхождении цен, выход при схождении) с конфигурируемыми порогами, монетой и биржами.
+
+Work Log:
+- Склонировал counterfactual5/funding-arb в funding-arb-upstream/; изучил архитектуру (venues/9 бирж, pure_futures_executor, watcher, futures_depth, core/*)
+- Карта адаптации: переиспользованы коннекторы бирж, стаканы (aster/bybit есть), ledger с atomic write + file lock, rollback/rebalance/single-leg-close, notify; сигнал и выход написаны с нуля
+- market/spread_signal.py: VWAP-проход по стакану, авто-направление (дешёвая→long), gross/net_edge c комиссиями и буферами, свежесть котировок, exit-сигнал по закрывающим bid/ask
+- execution/spread_convergence_executor.py: 9-шаговая схема исполнения (freshness→margin→size→нога1→fill-verify→нога2→reconcile→rebalance/rollback→реальные цены в ledger); dry-run пишет сигнальные VWAP-цены и симулированный exit-спред (сигнал vs факт)
+- execution/spread_watcher.py: выход по схождению ≤ exitThresholdPct, стоп-лосс (stopLossWidenPct), maxHoldMinutes, ребаланс перекоса, детекция исчезнувшей ноги (ошибка API ≠ пропавшая нога), watcher.jsonl
+- execution/run_spread_convergence.py: главный цикл (exit-pass через watch_once → entry-pass), журнал journal.jsonl; cli/spread_trade.py: signal/open/list/close
+- templates/config.spread_convergence.json: symbol, venues[2], entryThresholdPct 0.5, exitThresholdPct 0.2, tradeUsdPerPair 1000, takerFeePct aster 0.04/bybit 0.055, буферы, стоп/холд, autoDirection
+- tests/test_spread_convergence.py: 18 hermetic-тестов (vwap, направление в обе стороны, пороги, exit, стоп-лосс через monkeypatch, ноги) — 18/18 PASS; upstream-сьют 379/379 PASS
+- Live-проверка на DOOD aster↔bybit: сигнал считается (спред 0.29–0.48% за сессию, bot WAIT при net_edge<threshold); dry-run цикл open→ledger→close отработал; наблюдение: закрывающий спред шире входного на ширину стаканов (taker-taker платит обе ширины)
+- Документация: README_SPREAD_RU.md (быстрый старт, все параметры, схема исполнения, риски); упаковка download/spread_convergence_bot_funding-arb.zip (719K, без .git)
+
+Stage Summary:
+- Готов бот spread_convergence на базе upstream: конфигурируемые entry/exit-пороги (0.5/0.2 по бэктесту), монета (DOODUSDT), биржи (aster↔bybit), объём, комиссии, направление авто/фикс
+- Ключевые файлы: scripts/market/spread_signal.py, scripts/execution/spread_convergence_executor.py, scripts/execution/spread_watcher.py, scripts/execution/run_spread_convergence.py, scripts/cli/spread_trade.py, templates/config.spread_convergence.json, README_SPREAD_RU.md
+- Live-требования: ключи ASTER_API_KEY/SECRET, BYBIT_API_KEY/SECRET в scripts/.env; dry_run:false или FARB_LIVE=1
+- Вывод для пользователя: порог 0.5% вживую мал (ширина стаканов DOOD ~0.3-0.5 п.п. на круг), ориентир 1.2-1.5% или maker; dry-run capture_pct в ledger = метрика «сигнал vs факт»
+
+---
 Task ID: 1
 Agent: Z.ai (main)
 Task: Дневной бэктест спред-арбитража DOODUSDT (AsterDex ↔ Bybit): вход 0.5%, выход 0.2%, 1000 USDT на ногу, без фандинга; результат — PDF-отчёт + CSV сделок.
