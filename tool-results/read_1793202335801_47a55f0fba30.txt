@@ -1,0 +1,625 @@
+     1→#!/usr/bin/env python3
+     2→"""Spread-convergence executor — two-leg taker execution for price-spread arbitrage.
+     3→
+     4→Adapted from pure_futures_executor for the spread_convergence strategy:
+     5→the entry/exit signal is the executable cross-venue PRICE spread (bid/ask),
+     6→not the funding differential.
+     7→
+     8→Execution contract (per spec):
+     9→  1. Verify quote freshness            (done by signal layer, max_quote_age_sec)
+    10→  2. Verify margin on both venues      (spot->futures transfer chain)
+    11→  3. Size by the worst liquidity       (min precision, min notional, depth check)
+    12→  4. Open the first leg
+    13→  5. Verify the actual fill            (exec_qty + exec_price from the venue)
+    14→  6. Immediately open the second leg
+    15→  7. Reconcile actual quantities       (rebalance trim if legs mismatch)
+    16→  8. Partial second leg -> rebalance / emergency close
+    17→  9. Persist REAL executed prices      (never assume order = fill)
+    18→
+    19→Order sending is NOT treated as a fill: only venue-confirmed exec_qty/exec_price
+    20→are recorded. Cross-exchange execution is not atomic — best-effort rollback,
+    21→naked state raises a notification and requires manual handling.
+    22→"""
+    23→
+    24→from __future__ import annotations
+    25→
+    26→import sys
+    27→import time
+    28→import uuid
+    29→from concurrent.futures import ThreadPoolExecutor, as_completed
+    30→from pathlib import Path
+    31→from typing import Any
+    32→
+    33→SCRIPTS_DIR = Path(__file__).resolve().parent.parent
+    34→if str(SCRIPTS_DIR) not in sys.path:
+    35→    sys.path.insert(0, str(SCRIPTS_DIR))
+    36→
+    37→from core.demo_account import (  # noqa: E402
+    38→    load_demo_account,
+    39→    record_demo_close,
+    40→)
+    41→from core.notify import send_notification  # noqa: E402
+    42→from core.trading_mode import (  # noqa: E402
+    43→    MODE_DEMO,
+    44→    MODE_REAL,
+    45→    mode_dry_run,
+    46→    normalize_mode,
+    47→)
+    48→from execution.cross_venue_executor import (  # noqa: E402
+    49→    CrossVenueResult,
+    50→    _exec_qty,
+    51→    _filled,
+    52→    _floor_qty,
+    53→    _leg_market,
+    54→)
+    55→from execution.pure_futures_executor import (  # noqa: E402
+    56→    _check_futures_margin,
+    57→    _get_open_position,
+    58→    _make_futures_trade,
+    59→    _mark_closed,
+    60→    _record_position,
+    61→    _update_position,
+    62→    _venue,
+    63→    rebalance_pure_futures_pair,
+    64→)
+    65→from venues import get_venue  # noqa: E402
+    66→
+    67→POSITIONS_PATH = SCRIPTS_DIR / "data" / "spread-convergence" / "positions.json"
+    68→MARGIN_BUFFER = 1.05
+    69→_QTY_EPS = 1e-9
+    70→
+    71→
+    72→def _leg_qty_match(a: float, b: float, tolerance_pct: float) -> bool:
+    73→    """True when two leg quantities are within tolerance (default 0.1%)."""
+    74→    ref = max(abs(a), abs(b))
+    75→    if ref <= 0:
+    76→        return True
+    77→    return abs(a - b) / ref * 100.0 <= tolerance_pct
+    78→
+    79→
+    80→def open_spread_pair(
+    81→    base: str,
+    82→    long_venue_id: str,
+    83→    short_venue_id: str,
+    84→    trade_usd: float,
+    85→    *,
+    86→    dry_run: bool = True,
+    87→    mode: str | None = None,
+    88→    quote: str = "USDT",
+    89→    signal: dict[str, Any] | None = None,
+    90→    entry_spread_pct: float = 0.0,
+    91→    config: dict[str, Any] | None = None,
+    92→    long_venue: Any = None,
+    93→    short_venue: Any = None,
+    94→    positions_path: Path = POSITIONS_PATH,
+    95→    qty_tolerance_pct: float = 0.1,
+    96→) -> CrossVenueResult:
+    97→    """Open a spread-convergence pair: long perp on the cheap venue + short perp
+    98→    on the expensive venue.
+    99→
+   100→    mode: "demo" (paper fills from real books, virtual balance, any amounts) or
+   101→    "real" (live orders). Explicit `mode` wins; otherwise it is derived from the
+   102→    legacy `dry_run` flag for backward compatibility.
+   103→
+   104→    signal: dict from market/spread_signal.compute_entry_signal — stored in the
+   105→    ledger for audit; entry_spread_pct is the gross taker spread captured at open.
+   106→    """
+   107→    logs: list[str] = []
+   108→    executed: list[dict[str, Any]] = []
+   109→    resolved = normalize_mode(mode)
+   110→    if resolved is None:
+   111→        resolved = MODE_DEMO if dry_run else MODE_REAL
+   112→    mode = resolved
+   113→    dry_run = mode_dry_run(mode)
+   114→    lv = _venue(long_venue_id, long_venue)
+   115→    sv = _venue(short_venue_id, short_venue)
+   116→
+   117→    sc_cfg = (config or {}).get("spreadConvergence") or {}
+   118→
+   119→    # ── Step 3: size by the worst liquidity of the two books ──────────────
+   120→    long_mkt = _leg_market(lv, base, quote, futures=True)
+   121→    short_mkt = _leg_market(sv, base, quote, futures=True)
+   122→    long_px = float(long_mkt.get("price") or 0.0)
+   123→    short_px = float(short_mkt.get("price") or 0.0)
+   124→    if long_px <= 0 or short_px <= 0:
+   125→        return CrossVenueResult(
+   126→            False, "aborted", logs=[f"perp price unavailable long={long_px} short={short_px}"]
+   127→        )
+   128→
+   129→    qty_prec = min(int(long_mkt["quantity_precision"]), int(short_mkt["quantity_precision"]))
+   130→    ref_px = max(long_px, short_px)
+   131→    base_amount = _floor_qty(trade_usd / ref_px, qty_prec)
+   132→    if base_amount <= 0:
+   133→        return CrossVenueResult(False, "aborted", logs=["Quantity floored to 0, trade_usd too small"])
+   134→    # Exchange minimums: hard abort in real mode; demo only warns (the point
+   135→    # of demo is testing ANY amounts, even below exchange minimums).
+   136→    for leg_name, mkt in (("long", long_mkt), ("short", short_mkt)):
+   137→        if trade_usd < mkt["min_trade_usdt"] or base_amount < mkt["min_trade_base"]:
+   138→            msg = (
+   139→                f"{leg_name} leg below minimum: trade_usd={trade_usd} "
+   140→                f"(min {mkt['min_trade_usdt']}), base={base_amount} (min {mkt['min_trade_base']})"
+   141→            )
+   142→            if mode == MODE_REAL:
+   143→                return CrossVenueResult(False, "aborted", logs=[msg])
+   144→            logs.append(f"[DEMO warning] {msg} — a real order would be rejected")
+   145→
+   146→    position_id = (
+   147→        f"sc-{base.upper()}-{long_venue_id}-{short_venue_id}-"
+   148→        f"{int(time.time())}-{uuid.uuid4().hex[:6]}"
+   149→    )
+   150→    reason = (
+   151→        f"Spread-convergence open {base}: long@{long_venue_id} short@{short_venue_id} "
+   152→        f"entry_spread={entry_spread_pct:.4f}%"
+   153→    )
+   154→    long_trade = _make_futures_trade(base, "open_long", base_amount, long_px, qty_prec, reason)
+   155→    short_trade = _make_futures_trade(base, "open_short", base_amount, short_px, qty_prec, reason)
+   156→    long_market = {base: long_mkt}
+   157→    short_market = {base: short_mkt}
+   158→
+   159→    # ── Dry-run: simulate both legs and persist the intended state ────────
+   160→    if dry_run:
+   161→        # Paper mode: record the SIGNAL's executable VWAP prices (bid/ask),
+   162→        # not last price — keeps paper fills comparable to live fills.
+   163→        sim_long_px = float((signal or {}).get("long_entry_price") or long_px)
+   164→        sim_short_px = float((signal or {}).get("short_entry_price") or short_px)
+   165→        sim_qty = _floor_qty(
+   166→            float((signal or {}).get("qty_base_fillable") or base_amount), qty_prec
+   167→        ) or base_amount
+   168→        executed.extend(lv.execute_trades([long_trade], long_market, dry_run=True))
+   169→        executed.extend(sv.execute_trades([short_trade], short_market, dry_run=True))
+   170→        _record_position(
+   171→            {
+   172→                "id": position_id,
+   173→                "status": "open",
+   174→                "strategy": "spread_convergence",
+   175→                "mode": mode,
+   176→                "dry_run": True,
+   177→                "base": base,
+   178→                "direction": (signal or {}).get("direction", "forward"),
+   179→                "quote": quote,
+   180→                "long_venue": long_venue_id,
+   181→                "short_venue": short_venue_id,
+   182→                "qty": sim_qty,
+   183→                "long_qty": sim_qty,
+   184→                "short_qty": sim_qty,
+   185→                "long_price": sim_long_px,
+   186→                "short_price": sim_short_px,
+   187→                "trade_usd": trade_usd,
+   188→                "entry_spread_pct": entry_spread_pct,
+   189→                "signal": signal or {},
+   190→                "opened_at": int(time.time() * 1000),
+   191→            },
+   192→            positions_path,
+   193→        )
+   194→        if mode == MODE_DEMO:
+   195→            self_log_demo_balance(config, positions_path, logs)
+   196→        logs.append(
+   197→            f"[{mode.upper()}] open spread-convergence {base} qty={base_amount} "
+   198→            f"long@{long_venue_id} short@{short_venue_id} entry_spread={entry_spread_pct:.4f}%"
+   199→        )
+   200→        return CrossVenueResult(True, "simulated", position_id, executed, logs)
+   201→
+   202→    # ── Step 2: margin on both venues BEFORE the first order ──────────────
+   203→    margin_usd = trade_usd * MARGIN_BUFFER
+   204→    ok_long = _check_futures_margin(lv, long_venue_id, quote, margin_usd, logs)
+   205→    ok_short = _check_futures_margin(sv, short_venue_id, quote, margin_usd, logs)
+   206→    if not (ok_long and ok_short):
+   207→        return CrossVenueResult(False, "aborted", "", executed, logs)
+   208→    for venue, mkt in ((lv, long_mkt), (sv, short_mkt)):
+   209→        try:
+   210→            venue.initialize_futures_symbol(mkt["pair"])
+   211→        except Exception:
+   212→            pass
+   213→
+   214→    parallel_legs = bool(sc_cfg.get("parallelLegs", False))
+   215→
+   216→    def _reconcile(lq: float, sq: float) -> None:
+   217→        """Step 7/8: legs mismatched → trim the oversized leg once; escalate if it fails."""
+   218→        if _leg_qty_match(lq, sq, qty_tolerance_pct):
+   219→            return
+   220→        logs.append(f"Leg qty mismatch: long={lq} short={sq} → rebalance trim")
+   221→        rb = rebalance_pure_futures_pair(
+   222→            position_id,
+   223→            positions_path=positions_path,
+   224→            long_qty=lq,
+   225→            short_qty=sq,
+   226→            config=config,
+   227→        )
+   228→        executed.extend(rb.executed)
+   229→        logs.extend(rb.logs)
+   230→        if not rb.ok:
+   231→            send_notification(
+   232→                "SPREAD PAIR LEGS SKEWED",
+   233→                f"{position_id} {base}: legs long={lq} short={sq} after open, "
+   234→                f"rebalance failed — manual action required",
+   235→                config,
+   236→            )
+   237→
+   238→    # ── Parallel mode: submit both legs at once, rollback the filled one ──
+   239→    if parallel_legs:
+   240→        target_qty = _floor_qty(base_amount, qty_prec)
+   241→        short_trade["amount_base"] = target_qty
+   242→        short_trade["amount_usdt"] = round(target_qty * short_px, 4)
+   243→
+   244→        def _submit_long():
+   245→            return "long", lv.execute_trades([long_trade], long_market, dry_run=False)
+   246→
+   247→        def _submit_short():
+   248→            return "short", sv.execute_trades([short_trade], short_market, dry_run=False)
+   249→
+   250→        leg_results: dict[str, list[dict[str, Any]]] = {}
+   251→        with ThreadPoolExecutor(max_workers=2) as pool:
+   252→            f_long = pool.submit(_submit_long)
+   253→            f_short = pool.submit(_submit_short)
+   254→            for fut in as_completed([f_long, f_short]):
+   255→                try:
+   256→                    leg, res = fut.result()
+   257→                    leg_results[leg] = res
+   258→                except Exception as e:
+   259→                    logs.append(f"Parallel order exception: {e}")
+   260→
+   261→        res_long = leg_results.get("long", [])
+   262→        res_short = leg_results.get("short", [])
+   263→        executed.extend(res_long)
+   264→        executed.extend(res_short)
+   265→        long_ok, short_ok = _filled(res_long), _filled(res_short)
+   266→
+   267→        if long_ok and short_ok:
+   268→            lq = _exec_qty(res_long, target_qty)
+   269→            sq = _exec_qty(res_short, target_qty)
+   270→            pos_qty = _floor_qty(min(lq, sq), qty_prec)
+   271→            _record_position(
+   272→                {
+   273→                    "id": position_id,
+   274→                    "status": "open",
+   275→                    "strategy": "spread_convergence",
+   276→                    "mode": mode,
+   277→                    "dry_run": False,
+   278→                    "base": base,
+   279→                    "direction": (signal or {}).get("direction", "forward"),
+   280→                    "quote": quote,
+   281→                    "long_venue": long_venue_id,
+   282→                    "short_venue": short_venue_id,
+   283→                    "qty": pos_qty,
+   284→                    "long_qty": lq,
+   285→                    "short_qty": sq,
+   286→                    "long_price": res_long[0].get("exec_price", long_px),
+   287→                    "short_price": res_short[0].get("exec_price", short_px),
+   288→                    "trade_usd": trade_usd,
+   289→                    "entry_spread_pct": entry_spread_pct,
+   290→                    "signal": signal or {},
+   291→                    "opened_at": int(time.time() * 1000),
+   292→                    "parallel_legs": True,
+   293→                },
+   294→                positions_path,
+   295→            )
+   296→            _reconcile(lq, sq)
+   297→            logs.append(f"Parallel both legs filled: long={lq} short={sq} {base}")
+   298→            return CrossVenueResult(True, "filled", position_id, executed, logs)
+   299→
+   300→        if long_ok and not short_ok:
+   301→            logs.append("Parallel: long filled but short failed, rolling back long")
+   302→            rollback = _make_futures_trade(
+   303→                base, "close_long", target_qty, long_px, qty_prec,
+   304→                "ROLLBACK: parallel-legs short failed",
+   305→            )
+   306→            res_rb = lv.execute_trades([rollback], long_market, dry_run=False)
+   307→            executed.extend(res_rb)
+   308→            if _filled(res_rb):
+   309→                logs.append("Rollback succeeded, no naked position")
+   310→                return CrossVenueResult(False, "rolled_back", "", executed, logs)
+   311→            send_notification(
+   312→                "NAKED SPREAD POSITION",
+   313→                f"{position_id}: {long_venue_id} long {target_qty} {base} unhedged",
+   314→                config,
+   315→            )
+   316→            return CrossVenueResult(False, "naked", "", executed, logs)
+   317→
+   318→        if short_ok and not long_ok:
+   319→            logs.append("Parallel: short filled but long failed, rolling back short")
+   320→            rollback = _make_futures_trade(
+   321→                base, "close_short", target_qty, short_px, qty_prec,
+   322→                "ROLLBACK: parallel-legs long failed",
+   323→            )
+   324→            res_rb = sv.execute_trades([rollback], short_market, dry_run=False)
+   325→            executed.extend(res_rb)
+   326→            if _filled(res_rb):
+   327→                logs.append("Rollback succeeded, no naked position")
+   328→                return CrossVenueResult(False, "rolled_back", "", executed, logs)
+   329→            send_notification(
+   330→                "NAKED SPREAD POSITION",
+   331→                f"{position_id}: {short_venue_id} short {target_qty} {base} unhedged",
+   332→                config,
+   333→            )
+   334→            return CrossVenueResult(False, "naked", "", executed, logs)
+   335→
+   336→        logs.append("Parallel mode: both legs unfilled")
+   337→        return CrossVenueResult(False, "aborted", "", executed, logs)
+   338→
+   339→    # ── Sequential mode (default): first leg → verify → second leg ────────
+   340→    # Step 4: open the first leg.
+   341→    res_long = lv.execute_trades([long_trade], long_market, dry_run=False)
+   342→    executed.extend(res_long)
+   343→    if not _filled(res_long):
+   344→        # Step 5 failed on leg 1 → nothing to reconcile, safe abort.
+   345→        logs.append(
+   346→            f"Long leg failed: {res_long[0].get('error') if res_long else 'no result'}"
+   347→        )
+   348→        return CrossVenueResult(False, "aborted", "", executed, logs)
+   349→    exec_qty = _floor_qty(_exec_qty(res_long, base_amount), qty_prec)
+   350→    long_fill_px = float(res_long[0].get("exec_price") or long_px)
+   351→    logs.append(f"Step 4-5: long leg filled {long_venue_id} open_long {exec_qty} @ {long_fill_px}")
+   352→
+   353→    # Step 6: immediately open the second leg with the ACTUAL first-leg qty.
+   354→    short_trade["amount_base"] = exec_qty
+   355→    short_trade["amount_usdt"] = round(exec_qty * short_px, 4)
+   356→    res_short = sv.execute_trades([short_trade], short_market, dry_run=False)
+   357→    executed.extend(res_short)
+   358→
+   359→    if _filled(res_short):
+   360→        # Step 7: reconcile actual quantities.
+   361→        short_qty = _exec_qty(res_short, exec_qty)
+   362→        short_fill_px = float(res_short[0].get("exec_price") or short_px)
+   363→        logs.append(f"Step 6-7: short leg filled {short_venue_id} open_short {short_qty} @ {short_fill_px}")
+   364→        pos_qty = _floor_qty(min(exec_qty, short_qty), qty_prec)
+   365→
+   366→        # Step 9: persist REAL executed prices and the captured spread.
+   367→        real_entry_spread = (short_fill_px - long_fill_px) / long_fill_px * 100.0
+   368→        _record_position(
+   369→            {
+   370→                "id": position_id,
+   371→                "status": "open",
+   372→                "strategy": "spread_convergence",
+   373→                "mode": mode,
+   374→                "dry_run": False,
+   375→                "base": base,
+   376→                "direction": (signal or {}).get("direction", "forward"),
+   377→                "quote": quote,
+   378→                "long_venue": long_venue_id,
+   379→                "short_venue": short_venue_id,
+   380→                "qty": pos_qty,
+   381→                "long_qty": exec_qty,
+   382→                "short_qty": short_qty,
+   383→                "long_price": long_fill_px,
+   384→                "short_price": short_fill_px,
+   385→                "trade_usd": trade_usd,
+   386→                "entry_spread_pct": round(real_entry_spread, 6),
+   387→                "signal": signal or {},
+   388→                "opened_at": int(time.time() * 1000),
+   389→            },
+   390→            positions_path,
+   391→        )
+   392→        _reconcile(exec_qty, short_qty)
+   393→        return CrossVenueResult(True, "filled", position_id, executed, logs)
+   394→
+   395→    # Step 8: second leg failed → emergency rollback of the first leg.
+   396→    logs.append(
+   397→        f"Short leg failed: {res_short[0].get('error') if res_short else 'no result'}, "
+   398→        f"rolling back long leg"
+   399→    )
+   400→    send_notification(
+   401→        "Spread Pair Leg Failure",
+   402→        f"{short_venue_id} open_short {base} failed; rolling back {long_venue_id} close_long {exec_qty}",
+   403→        config,
+   404→    )
+   405→    rollback = _make_futures_trade(
+   406→        base, "close_long", exec_qty, long_px, qty_prec,
+   407→        "ROLLBACK: spread-convergence short leg failed",
+   408→    )
+   409→    res_rb = lv.execute_trades([rollback], long_market, dry_run=False)
+   410→    executed.extend(res_rb)
+   411→    if _filled(res_rb):
+   412→        logs.append("Rollback succeeded, no naked position")
+   413→        return CrossVenueResult(False, "rolled_back", "", executed, logs)
+   414→
+   415→    logs.append("Rollback failed! Long leg naked, requires manual handling")
+   416→    send_notification(
+   417→        "NAKED SPREAD POSITION",
+   418→        f"Spread-convergence rollback failed: {long_venue_id} long {exec_qty} {base} unhedged",
+   419→        config,
+   420→    )
+   421→    return CrossVenueResult(False, "naked", "", executed, logs)
+   422→
+   423→
+   424→def self_log_demo_balance(
+   425→    config: dict[str, Any] | None,
+   426→    positions_path: Path,
+   427→    logs: list[str],
+   428→) -> None:
+   429→    """Demo-mode helper: log the virtual balance and free margin after a change.
+   430→
+   431→    Free margin = balance − Σ(2 × trade_usd) over open demo pairs (margin locked
+   432→    1x per leg). Negative free margin does NOT block paper trading (any amounts
+   433→    is the point of demo), it just means the setup is unrealistic for live.
+   434→    """
+   435→    try:
+   436→        from execution.pure_futures_executor import load_pure_futures_positions
+   437→
+   438→        acc = load_demo_account(config, data_dir=positions_path.parent)
+   439→        locked = sum(
+   440→            2.0 * float(p.get("trade_usd", 0) or 0)
+   441→            for p in load_pure_futures_positions(positions_path)
+   442→            if p.get("status") == "open" and normalize_mode(p.get("mode")) == MODE_DEMO
+   443→        )
+   444→        free = float(acc["balance_usdt"]) - locked
+   445→        logs.append(
+   446→            f"[DEMO] balance={acc['balance_usdt']:.2f} USDT, locked={locked:.2f}, "
+   447→            f"free={free:.2f}"
+   448→            + ("  (⚠ free margin negative — unrealistic for live)" if free < 0 else "")
+   449→        )
+   450→    except Exception as e:  # demo accounting must never block paper trading
+   451→        logs.append(f"[DEMO] balance info unavailable: {e}")
+   452→
+   453→
+   454→def close_spread_pair(
+   455→    position_id: str,
+   456→    *,
+   457→    dry_run: bool | None = None,
+   458→    mode: str | None = None,
+   459→    quote: str = "USDT",
+   460→    config: dict[str, Any] | None = None,
+   461→    long_venue: Any = None,
+   462→    short_venue: Any = None,
+   463→    positions_path: Path = POSITIONS_PATH,
+   464→    exit_reason: str = "spread_converged",
+   465→) -> CrossVenueResult:
+   466→    """Close an open spread-convergence pair (short leg first; re-hedge if the
+   467→    long close fails). Persists the realized exit spread and capture.
+   468→
+   469→    Demo-mode positions additionally book virtual PnL (gross − taker fees)
+   470→    into the demo account.
+   471→    """
+   472→    pos = _get_open_position(position_id, positions_path)
+   473→    if pos is None:
+   474→        return CrossVenueResult(
+   475→            False, "aborted", logs=[f"open position not found {position_id}"]
+   476→        )
+   477→    base = str(pos["base"])
+   478→    long_id = str(pos["long_venue"])
+   479→    short_id = str(pos["short_venue"])
+   480→    if mode is not None and normalize_mode(mode):
+   481→        dry_run = mode_dry_run(normalize_mode(mode))
+   482→    if dry_run is None:
+   483→        dry_run = bool(pos.get("dry_run", True))
+   484→    # Accounting mode comes from the position record (an old demo position
+   485→    # must close as demo even if the caller passed a different mode override).
+   486→    pos_mode = normalize_mode(pos.get("mode")) or (
+   487→        MODE_DEMO if dry_run else MODE_REAL
+   488→    )
+   489→
+   490→    lv = _venue(long_id, long_venue)
+   491→    sv = _venue(short_id, short_venue)
+   492→    long_mkt = _leg_market(lv, base, quote, futures=True)
+   493→    short_mkt = _leg_market(sv, base, quote, futures=True)
+   494→    long_px = float(long_mkt.get("price") or pos.get("long_price") or 0.0)
+   495→    short_px = float(short_mkt.get("price") or pos.get("short_price") or 0.0)
+   496→
+   497→    qty = float(
+   498→        pos.get("qty") or min(float(pos.get("long_qty", 0)), float(pos.get("short_qty", 0)))
+   499→    )
+   500→    qty_prec = min(int(long_mkt["quantity_precision"]), int(short_mkt["quantity_precision"]))
+   501→    qty = _floor_qty(qty, qty_prec)
+   502→    if qty <= 0:
+   503→        return CrossVenueResult(False, "aborted", position_id, logs=["invalid position quantity"])
+   504→
+   505→    logs: list[str] = []
+   506→    reason = f"Spread-convergence close {position_id} ({exit_reason})"
+   507→    short_close = _make_futures_trade(base, "close_short", qty, short_px, qty_prec, reason)
+   508→    long_close = _make_futures_trade(base, "close_long", qty, long_px, qty_prec, reason)
+   509→    short_market = {base: short_mkt}
+   510→    long_market = {base: long_mkt}
+   511→    executed: list[dict[str, Any]] = []
+   512→
+   513→    if dry_run:
+   514→        # Paper mode: record a simulated exit spread from the live books so the
+   515→        # ledger captures "signal vs reality" for strategy evaluation.
+   516→        sim_exit_spread = None
+   517→        try:
+   518→            from market.spread_signal import compute_exit_signal
+   519→
+   520→            books = {}
+   521→            from market.spread_signal import fetch_books as _fb
+   522→
+   523→            books = _fb([long_id, short_id], base, quote,
+   524→                        limit=int(((config or {}).get("spreadConvergence") or {}).get("bookLimit", 50)))
+   525→            esig = compute_exit_signal(pos, books)
+   526→            if esig.get("ok"):
+   527→                sim_exit_spread = esig["exit_spread_pct"]
+   528→        except Exception:
+   529→            pass
+   530→        close_info: dict[str, Any] = {
+   531→            "dry_run": True,
+   532→            "mode": pos_mode,
+   533→            "exit_reason": exit_reason,
+   534→        }
+   535→        if sim_exit_spread is not None:
+   536→            entry_spread0 = float(pos.get("entry_spread_pct", 0.0) or 0.0)
+   537→            close_info.update({
+   538→                "exit_spread_pct": sim_exit_spread,
+   539→                "entry_spread_pct": entry_spread0,
+   540→                "capture_pct": round(entry_spread0 - sim_exit_spread, 6),
+   541→            })
+   542→            if esig.get("long_exit_price") and esig.get("short_exit_price"):
+   543→                close_info["long_price"] = float(esig["long_exit_price"])
+   544→                close_info["short_price"] = float(esig["short_exit_price"])
+   545→        executed.extend(sv.execute_trades([short_close], short_market, dry_run=True))
+   546→        executed.extend(lv.execute_trades([long_close], long_market, dry_run=True))
+   547→        if pos_mode == MODE_DEMO:
+   548→            pnl = record_demo_close(pos, close_info, config, data_dir=positions_path.parent)
+   549→            close_info.update({
+   550→                "gross_pnl_usd": round(pnl["gross_pnl_usd"], 6),
+   551→                "fees_usd": round(pnl["fees_usd"], 6),
+   552→                "net_pnl_usd": round(pnl["net_pnl_usd"], 6),
+   553→                "balance_after_usdt": pnl["balance_after_usdt"],
+   554→            })
+   555→            logs.append(
+   556→                f"[DEMO] net PnL {pnl['net_pnl_usd']:+.4f} USD "
+   557→                f"(gross {pnl['gross_pnl_usd']:+.4f} − fees {pnl['fees_usd']:.4f}) | "
+   558→                f"balance {pnl['balance_after_usdt']:.2f} USDT"
+   559→            )
+   560→        _mark_closed(position_id, close_info, positions_path)
+   561→        logs.append(f"[{pos_mode.upper()}] close spread-convergence {base} qty={qty} ({exit_reason})")
+   562→        return CrossVenueResult(True, "simulated", position_id, executed, logs)
+   563→
+   564→    # Short leg first (it is the riskier leg to leave open).
+   565→    res_short = sv.execute_trades([short_close], short_market, dry_run=False)
+   566→    executed.extend(res_short)
+   567→    if not _filled(res_short):
+   568→        logs.append(
+   569→            f"Short close failed: {res_short[0].get('error') if res_short else 'no result'}"
+   570→        )
+   571→        return CrossVenueResult(False, "aborted", position_id, executed, logs)
+   572→    closed_short_qty = _exec_qty(res_short, qty)
+   573→    logs.append(f"Short leg closed {short_id} close_short {closed_short_qty} {base}")
+   574→
+   575→    long_close["amount_base"] = _floor_qty(closed_short_qty, qty_prec)
+   576→    res_long = lv.execute_trades([long_close], long_market, dry_run=False)
+   577→    executed.extend(res_long)
+   578→    if _filled(res_long):
+   579→        short_exit_px = float(res_short[0].get("exec_price") or short_px)
+   580→        long_exit_px = float(res_long[0].get("exec_price") or long_px)
+   581→        exit_spread = (short_exit_px - long_exit_px) / long_exit_px * 100.0
+   582→        entry_spread = float(pos.get("entry_spread_pct", 0.0) or 0.0)
+   583→        _mark_closed(
+   584→            position_id,
+   585→            {
+   586→                "exit_reason": exit_reason,
+   587→                "short_price": short_exit_px,
+   588→                "long_price": long_exit_px,
+   589→                "entry_spread_pct": entry_spread,
+   590→                "exit_spread_pct": round(exit_spread, 6),
+   591→                "capture_pct": round(entry_spread - exit_spread, 6),
+   592→            },
+   593→            positions_path,
+   594→        )
+   595→        logs.append(
+   596→            f"Long leg closed {long_id} close_long {long_close['amount_base']} {base} | "
+   597→            f"exit_spread={exit_spread:.4f}% capture={entry_spread - exit_spread:.4f}%"
+   598→        )
+   599→        return CrossVenueResult(True, "filled", position_id, executed, logs)
+   600→
+   601→    # Long close failed → re-open short to restore the hedge.
+   602→    logs.append("Long close failed; re-opening short to restore hedge")
+   603→    reopen = _make_futures_trade(
+   604→        base, "open_short", closed_short_qty, short_px, qty_prec,
+   605→        "ROLLBACK: spread-convergence long close failed",
+   606→    )
+   607→    send_notification(
+   608→        "Spread Pair Close Rollback",
+   609→        f"{long_id} close_long {base} failed; re-opening {short_id} open_short {closed_short_qty}",
+   610→        config,
+   611→    )
+   612→    res_rb = sv.execute_trades([reopen], short_market, dry_run=False)
+   613→    executed.extend(res_rb)
+   614→    if _filled(res_rb):
+   615→        logs.append("Re-hedged; position remains open")
+   616→        return CrossVenueResult(False, "rolled_back", position_id, executed, logs)
+   617→
+   618→    logs.append("Re-hedge failed! Long leg is naked and requires manual handling")
+   619→    send_notification(
+   620→        "NAKED SPREAD POSITION",
+   621→        f"Spread-convergence close rollback failed: {long_id} long {base} unhedged",
+   622→        config,
+   623→    )
+   624→    return CrossVenueResult(False, "naked", position_id, executed, logs)
+   625→
