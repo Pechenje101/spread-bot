@@ -1,4 +1,26 @@
 ---
+Task ID: 5
+Agent: Z.ai (main)
+Task: Бэктест бота на ERAUSDT (Aster ↔ Bybit), 24 часа, вход 0.6% / выход 0.2% — PDF-отчёт + CSV сделок.
+
+Work Log:
+- Живая проверка листинга: ERAUSDT linear Trading на Bybit (tick 0.00001, qtyStep 1, funding 4ч) и на Aster fapi (24h оборот ~$235k); цена ~$0.084
+- scripts/fetch_era.py: 1440 минут Bybit / 1439 Aster за окно 27.10 11:56 — 28.10 11:54 МСК, пересечение 1439 минут
+- scripts/backtest_era.py: тот же конечный автомат, что у DOOD (вход ≥0.6%, выход ≤0.2%, 1000 USDT/ногу, taker A 0.04% / B 0.1%, Bybit 0.055%, форс-клоуз на границе): 44 сделки, 100% winrate, gross $265.91, net +$182.31 (A) / +$129.51 (B), avg $4.14, best $8.27, worst $0.68 (принудительный), время в позиции 36.3%; спред mean -0.371%, min -2.003%, max +0.959%; 42 лонг-Aster / 2 шорт-Aster; sensitivity-сетка 5×3 (лучший 0.5|0.2 $216.67, выбранная 0.6|0.2 $182.31)
+- scripts/extra_stats_era.py → backtest_era_extra.json (число циклов на сетке, длительности: mean 11.9 / median 7 / max 85 мин, top-5, направления)
+- scripts/measure_era_live.py: живой замер глубины ERA через production-путь бота (futures_depth.fetch_futures_depth, VWAP $1000 по 50 уровням): Aster top-spread 0.557%, slip buy/sell 0.43/0.61%; Bybit 0.048%, 0.09/0.09%; исполнимый net_edge (лонг Aster) +0.075% сейчас; полный круг трения ~1.4% vs гарантированный захват 0.4% → taker-версия на ERA требует порога ≥1.5-2% или maker
+- Фандинг (в отчёт): Aster -0.309%/4ч, Bybit -0.281%/4ч; для хеджа лонг Aster/шорт Bybit нетто ≈ +0.03%/интервал — почти нейтрально
+- Графики: make_charts_era.py → download/assets/era_spread.png, era_equity.png, era_hist.png (DejaVu Sans, подписи «Рис. N» в PDF)
+- PDF (полная цепочка pdf-скилла перечитана: SKILL.md, fonts.md, report.md целиком, cover.md T07, palette, charts, overflow, pagination, typography, fill-engine, cover-backgrounds, geometry): build_report_era.py (8 разделов, TocDocTemplate+multiBuild, Template 07 palette, install_font_fallback, таблицы Paragraph-only, KPI-карточки, живой замер глубины в разделе 7), cover_era.html (Template 07 Crystal Blue) → poster_validate PASS → cover_validate PASS → html2poster 794px → merge_pdf_era.py (normalize A4) → meta.brand, font.check 0 issues, pages.clean 0 blank, pdf_qa PASS 12/12, визуальный QA страниц 1/2/4/8
+- Деливераблы: download/Бэктест_ERAUSDT_AsterDex_Bybit.pdf (11 стр., 868 KB), download/backtest_ERA_trades.csv (44 сделки)
+
+Stage Summary:
+- ERAUSDT: 44 цикла/24ч, 100% в плюс, net +$182.31 (General) / +$129.51 (Group B); гарантированный захват 0.4%=$4.00 покрывает комиссию B с запасом $0.90 — экономика цикла прочнее, чем у DOOD при 0.5/0.2
+- КЛЮЧЕВАЯ НАХОДКА: стакан Aster по ERA в ~10 раз шире Bybit; полный круг taker-трения ~1.4% > захвата 0.4% → для live: maker-исполнение (порог 0.6/0.2 снова прибыльный) или порог ≥1.5-2% при taker, или нога $300-400
+- Рекомендованные пары для taker-режима — ликвидные из watchlist (SOL, DOGE); ERA — кандидат на maker
+- Пайплайн бэктеста параметризован: fetch_era/backtest_era/extra_stats_era/make_charts_era/build_report_era/merge_pdf_era — переиспользуется для любой монеты сменой SYMBOL/порогов
+
+---
 Task ID: 4
 Agent: Z.ai (main)
 Task: Свобода выбора монет — мультисимвольный watchlist + pre-flight проверка любой монеты.

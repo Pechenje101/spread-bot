@@ -1,0 +1,621 @@
+     1→# -*- coding: utf-8 -*-
+     2→"""Build body PDF for DOODUSDT backtest report (Report route, ReportLab, Template 07 body palette)."""
+     3→import hashlib
+     4→import json
+     5→import os
+     6→import sys
+     7→
+     8→PDF_SKILL_DIR = "/home/z/my-project/skills/pdf"
+     9→sys.path.insert(0, os.path.join(PDF_SKILL_DIR, "scripts"))
+    10→
+    11→from reportlab.lib import colors
+    12→from reportlab.lib.enums import TA_CENTER, TA_JUSTIFY, TA_LEFT
+    13→from reportlab.lib.pagesizes import A4
+    14→from reportlab.lib.styles import ParagraphStyle
+    15→from reportlab.lib.units import inch
+    16→from reportlab.pdfbase import pdfmetrics
+    17→from reportlab.pdfbase.pdfmetrics import registerFontFamily
+    18→from reportlab.pdfbase.ttfonts import TTFont
+    19→from reportlab.platypus import (BaseDocTemplate, CondPageBreak, Frame, HRFlowable,
+    20→                                Image, KeepTogether, PageBreak, PageTemplate,
+    21→                                Paragraph, Spacer, Table, TableStyle)
+    22→from reportlab.platypus.tableofcontents import TableOfContents
+    23→from PIL import Image as PILImage
+    24→
+    25→# ---------------- fonts ----------------
+    26→FONT_DIR = "/usr/share/fonts"
+    27→pdfmetrics.registerFont(TTFont("NotoSerifSC", f"{FONT_DIR}/truetype/noto-serif-sc/NotoSerifSC-Regular.ttf"))
+    28→pdfmetrics.registerFont(TTFont("NotoSerifSC-Bold", f"{FONT_DIR}/truetype/noto-serif-sc/NotoSerifSC-Bold.ttf"))
+    29→pdfmetrics.registerFont(TTFont("SarasaMonoSC", f"{FONT_DIR}/truetype/chinese/SarasaMonoSC-Regular.ttf"))
+    30→pdfmetrics.registerFont(TTFont("FreeSerif", f"{FONT_DIR}/truetype/freefont/FreeSerif.ttf"))
+    31→pdfmetrics.registerFont(TTFont("FreeSerif-Bold", f"{FONT_DIR}/truetype/freefont/FreeSerifBold.ttf"))
+    32→pdfmetrics.registerFont(TTFont("FreeSerif-Italic", f"{FONT_DIR}/truetype/freefont/FreeSerifItalic.ttf"))
+    33→pdfmetrics.registerFont(TTFont("FreeSerif-BoldItalic", f"{FONT_DIR}/truetype/freefont/FreeSerifBoldItalic.ttf"))
+    34→pdfmetrics.registerFont(TTFont("DejaVuSans", f"{FONT_DIR}/truetype/dejavu/DejaVuSansMono.ttf"))
+    35→
+    36→registerFontFamily("NotoSerifSC", normal="NotoSerifSC", bold="NotoSerifSC-Bold")
+    37→registerFontFamily("FreeSerif", normal="FreeSerif", bold="FreeSerif-Bold",
+    38→                   italic="FreeSerif-Italic", boldItalic="FreeSerif-BoldItalic")
+    39→registerFontFamily("DejaVuSans", normal="DejaVuSans", bold="DejaVuSans")
+    40→
+    41→from pdf import install_font_fallback  # noqa: E402
+    42→install_font_fallback()
+    43→
+    44→# ---------------- Template 07 Crystal Blue body palette (fixed, per typesetting/cover.md) ----------------
+    45→PAGE_BG      = colors.HexColor("#f5f8fc")
+    46→SECTION_BG   = colors.HexColor("#edf2f9")
+    47→CARD_BG      = colors.HexColor("#e4ecf5")
+    48→TABLE_STRIPE = colors.HexColor("#eef3fa")
+    49→HEADER_FILL  = colors.HexColor("#1a4a7a")
+    50→BORDER       = colors.HexColor("#c0d0e2")
+    51→ACCENT       = colors.HexColor("#2d7ab3")
+    52→TEXT_PRIMARY = colors.HexColor("#142840")
+    53→TEXT_MUTED   = colors.HexColor("#5a7a96")
+    54→
+    55→TABLE_HEADER_COLOR = HEADER_FILL
+    56→TABLE_ROW_EVEN = colors.white
+    57→TABLE_ROW_ODD = TABLE_STRIPE
+    58→
+    59→# ---------------- layout constants ----------------
+    60→PAGE_W, PAGE_H = A4
+    61→MARGIN = 58.0
+    62→TOP_MARGIN = 64.0
+    63→BOTTOM_MARGIN = 56.0
+    64→AVAIL_W = PAGE_W - 2 * MARGIN
+    65→AVAIL_H = PAGE_H - TOP_MARGIN - BOTTOM_MARGIN
+    66→
+    67→SCRIPTS = "/home/z/my-project/scripts"
+    68→ASSETS = "/home/z/my-project/download/assets"
+    69→OUT = "/home/z/my-project/scripts/body_dood.pdf"
+    70→
+    71→NBSP = "\u00a0"
+    72→
+    73→# ---------------- styles ----------------
+    74→S = {}
+    75→S["body"] = ParagraphStyle("Body", fontName="FreeSerif", fontSize=10.5, leading=17,
+    76→                           alignment=TA_JUSTIFY, textColor=TEXT_PRIMARY,
+    77→                           spaceBefore=0, spaceAfter=8)
+    78→S["bullet"] = ParagraphStyle("Bullet", parent=S["body"], alignment=TA_LEFT,
+    79→                             leftIndent=16, bulletIndent=4, spaceAfter=5,
+    80→                             bulletFontName="FreeSerif")
+    81→S["h1"] = ParagraphStyle("H1", fontName="FreeSerif-Bold", fontSize=20, leading=25,
+    82→                         textColor=HEADER_FILL, spaceBefore=0, spaceAfter=4)
+    83→S["h2"] = ParagraphStyle("H2", fontName="FreeSerif-Bold", fontSize=13.5, leading=18,
+    84→                         textColor=TEXT_PRIMARY, spaceBefore=14, spaceAfter=6)
+    85→S["caption"] = ParagraphStyle("Caption", fontName="FreeSerif", fontSize=8.5, leading=12,
+    86→                              alignment=TA_CENTER, textColor=TEXT_MUTED,
+    87→                              spaceBefore=0, spaceAfter=0)
+    88→S["toc_title"] = ParagraphStyle("TocTitle", fontName="FreeSerif-Bold", fontSize=20,
+    89→                                leading=26, textColor=HEADER_FILL, spaceAfter=14)
+    90→S["quote"] = ParagraphStyle("Quote", fontName="FreeSerif-Italic", fontSize=10.5, leading=17,
+    91→                            leftIndent=24, textColor=TEXT_PRIMARY, spaceBefore=6, spaceAfter=10)
+    92→S["th"] = ParagraphStyle("TH", fontName="FreeSerif", fontSize=9.5, leading=12.5,
+    93→                         alignment=TA_CENTER, textColor=colors.white)
+    94→S["tc"] = ParagraphStyle("TC", fontName="FreeSerif", fontSize=9.5, leading=12.5,
+    95→                         alignment=TA_CENTER, textColor=TEXT_PRIMARY)
+    96→S["tl"] = ParagraphStyle("TL", fontName="FreeSerif", fontSize=9.5, leading=12.5,
+    97→                         alignment=TA_LEFT, textColor=TEXT_PRIMARY)
+    98→S["stat_big"] = ParagraphStyle("StatBig", fontName="FreeSerif-Bold", fontSize=19, leading=23,
+    99→                               textColor=ACCENT, alignment=TA_CENTER)
+   100→S["stat_lbl"] = ParagraphStyle("StatLbl", fontName="FreeSerif", fontSize=8, leading=10.5,
+   101→                               textColor=TEXT_MUTED, alignment=TA_CENTER)
+   102→
+   103→# ---------------- data ----------------
+   104→with open(f"{SCRIPTS}/backtest_results.json") as f:
+   105→    R = json.load(f)
+   106→with open(f"{SCRIPTS}/backtest_extra.json") as f:
+   107→    X = json.load(f)
+   108→
+   109→A = R["scenario_a"]
+   110→B = R["scenario_b"]
+   111→SP = R["spread_stats"]
+   112→SEN = R["sensitivity"]
+   113→SEN_CNT = X["sens_counts"]
+   114→DUR = X["dur"]
+   115→TOP5 = X["top5"]
+   116→LS = X["long_short"]
+   117→
+   118→# ---------------- doc template ----------------
+   119→def draw_page(canvas, doc):
+   120→    canvas.saveState()
+   121→    canvas.setFillColor(PAGE_BG)
+   122→    canvas.rect(0, 0, PAGE_W, PAGE_H, fill=1, stroke=0)
+   123→    # header
+   124→    canvas.setFont("FreeSerif", 7.5)
+   125→    canvas.setFillColor(TEXT_MUTED)
+   126→    canvas.drawString(MARGIN, PAGE_H - 40, "Бэктест спред-арбитража DOODUSDT · AsterDex / Bybit")
+   127→    canvas.setStrokeColor(ACCENT)
+   128→    canvas.setLineWidth(1.2)
+   129→    canvas.line(MARGIN, PAGE_H - 46, PAGE_W - MARGIN, PAGE_H - 46)
+   130→    # footer
+   131→    canvas.setFont("FreeSerif", 9)
+   132→    canvas.setFillColor(TEXT_MUTED)
+   133→    num = "i" if doc.page == 1 else str(doc.page - 1)
+   134→    canvas.drawCentredString(PAGE_W / 2.0, 0.5 * inch, num)
+   135→    canvas.restoreState()
+   136→
+   137→
+   138→class ReportDoc(BaseDocTemplate):
+   139→    def __init__(self, filename, **kw):
+   140→        super().__init__(filename, **kw)
+   141→        frame = Frame(MARGIN, BOTTOM_MARGIN, AVAIL_W, AVAIL_H, id="F",
+   142→                      leftPadding=0, rightPadding=0, topPadding=0, bottomPadding=0)
+   143→        self.addPageTemplates([PageTemplate(id="main", frames=[frame], onPage=draw_page)])
+   144→
+   145→    def afterFlowable(self, flowable):
+   146→        if hasattr(flowable, "bookmark_name"):
+   147→            level = getattr(flowable, "bookmark_level", 0)
+   148→            text = getattr(flowable, "bookmark_text", "")
+   149→            key = getattr(flowable, "bookmark_key", "")
+   150→            # TOC page shows roman 'i'; visible body numbering = doc.page - 1
+   151→            self.notify("TOCEntry", (level, text, self.page - 1, key))
+   152→
+   153→
+   154→# ---------------- helpers ----------------
+   155→def add_heading(text, style, level=0):
+   156→    key = "h_" + hashlib.md5(text.encode()).hexdigest()[:8]
+   157→    p = Paragraph('<a name="%s"/><b>%s</b>' % (key, text), style)
+   158→    p.bookmark_name = key
+   159→    p.bookmark_level = level
+   160→    p.bookmark_text = text
+   161→    p.bookmark_key = key
+   162→    return p
+   163→
+   164→
+   165→def h1_block(text, first_flowable=None):
+   166→    """H1 with accent rule; orphan prevention via CondPageBreak."""
+   167→    items = [add_heading(text, S["h1"], level=0),
+   168→             HRFlowable(width="100%", color=ACCENT, thickness=1.2,
+   169→                        spaceBefore=2, spaceAfter=10)]
+   170→    if first_flowable is not None:
+   171→        items.append(first_flowable)
+   172→    return [CondPageBreak(AVAIL_H * 0.25), KeepTogether(items)]
+   173→
+   174→
+   175→def para(text):
+   176→    return Paragraph(text, S["body"])
+   177→
+   178→
+   179→def embed_image(path, max_width=AVAIL_W, max_height=A4[1] * 0.35):
+   180→    pil = PILImage.open(path)
+   181→    ow, oh = pil.size
+   182→    ratio = min(max_width / ow if ow > max_width else 1.0,
+   183→                max_height / oh if oh > max_height else 1.0)
+   184→    return Image(path, width=ow * ratio, height=oh * ratio)
+   185→
+   186→
+   187→def figure(path, caption_text, max_height=A4[1] * 0.35):
+   188→    img = embed_image(path, max_width=AVAIL_W, max_height=max_height)
+   189→    cap = Paragraph(caption_text, S["caption"])
+   190→    return [Spacer(1, 16), KeepTogether([img, Spacer(1, 8), cap]), Spacer(1, 16)]
+   191→
+   192→
+   193→def make_table(header_row, rows, ratios, align_first_left=True):
+   194→    """All cells wrapped in Paragraph. ratios sum to 1.0."""
+   195→    col_widths = [r * AVAIL_W for r in ratios]
+   196→    assert sum(col_widths) <= AVAIL_W + 0.5
+   197→    data = [[Paragraph("<b>%s</b>" % h, S["th"]) for h in header_row]]
+   198→    for row in rows:
+   199→        cells = []
+   200→        for j, cell in enumerate(row):
+   201→            st = S["tl"] if (j == 0 and align_first_left) else S["tc"]
+   202→            cells.append(Paragraph(str(cell), st))
+   203→        data.append(cells)
+   204→    t = Table(data, colWidths=col_widths, hAlign="CENTER", repeatRows=1)
+   205→    style = [
+   206→        ("BACKGROUND", (0, 0), (-1, 0), TABLE_HEADER_COLOR),
+   207→        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+   208→        ("GRID", (0, 0), (-1, -1), 0.5, BORDER),
+   209→        ("LEFTPADDING", (0, 0), (-1, -1), 6),
+   210→        ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+   211→        ("TOPPADDING", (0, 0), (-1, -1), 5),
+   212→        ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+   213→    ]
+   214→    for i in range(1, len(data)):
+   215→        style.append(("BACKGROUND", (0, i), (-1, i),
+   216→                      TABLE_ROW_EVEN if i % 2 == 1 else TABLE_ROW_ODD))
+   217→    t.setStyle(TableStyle(style))
+   218→    return t
+   219→
+   220→
+   221→def kpi_row(cards):
+   222→    """Row of KPI cards: list of (value, label)."""
+   223→    n = len(cards)
+   224→    gap = 10
+   225→    card_w = (AVAIL_W - gap * (n - 1)) / n
+   226→    cells = []
+   227→    for v, l in cards:
+   228→        inner = Table(
+   229→            [[Paragraph("<b>%s</b>" % v, S["stat_big"])],
+   230→             [Paragraph(l, S["stat_lbl"])]],
+   231→            colWidths=[card_w - 2])
+   232→        inner.setStyle(TableStyle([
+   233→            ("BACKGROUND", (0, 0), (-1, -1), CARD_BG),
+   234→            ("BOX", (0, 0), (-1, -1), 1, ACCENT),
+   235→            ("TOPPADDING", (0, 0), (-1, 0), 9),
+   236→            ("BOTTOMPADDING", (0, 1), (-1, 1), 9),
+   237→            ("TOPPADDING", (0, 1), (-1, 1), 2),
+   238→            ("BOTTOMPADDING", (0, 0), (-1, 0), 2),
+   239→            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+   240→        ]))
+   241→        cells.append(inner)
+   242→    outer = Table([cells], colWidths=[card_w] * n, hAlign="CENTER")
+   243→    outer.setStyle(TableStyle([
+   244→        ("LEFTPADDING", (0, 0), (-1, -1), 0),
+   245→        ("RIGHTPADDING", (0, 0), (-1, -1), gap if n > 1 else 0),
+   246→        ("RIGHTPADDING", (-1, 0), (-1, -1), 0),
+   247→        ("TOPPADDING", (0, 0), (-1, -1), 0),
+   248→        ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
+   249→        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+   250→    ]))
+   251→    return outer
+   252→
+   253→
+   254→def fmt_usd(v, sign=False):
+   255→    s = ("+" if (sign and v >= 0) else "") + ("-" if v < 0 else "")
+   256→    a = abs(v)
+   257→    whole = int(a)
+   258→    frac = int(round((a - whole) * 100))
+   259→    if frac == 100:
+   260→        whole += 1
+   261→        frac = 0
+   262→    return "%s$%d.%02d" % (s, whole, frac)
+   263→
+   264→
+   265→# ---------------- story ----------------
+   266→story = []
+   267→
+   268→# --- TOC (page i) ---
+   269→toc = TableOfContents()
+   270→toc.levelStyles = [
+   271→    ParagraphStyle("TOC0", fontName="FreeSerif", fontSize=11, leading=19,
+   272→                   leftIndent=6, textColor=TEXT_PRIMARY),
+   273→]
+   274→toc.dotsMinLevel = 0
+   275→story.append(Paragraph("<b>Содержание</b>", S["toc_title"]))
+   276→story.append(HRFlowable(width="100%", color=ACCENT, thickness=1.2, spaceBefore=0, spaceAfter=12))
+   277→story.append(toc)
+   278→story.append(PageBreak())
+   279→
+   280→# ================= 1. Резюме =================
+   281→story += h1_block("1. Резюме", para(
+   282→    "В отчёте представлены результаты суточного бэктеста межбиржевой спредовой стратегии на перпетуале "
+   283→    "DOODUSDT: одна и та же монета торгуется на бирже AsterDex и на Bybit, а робот покупает фьючерс там, "
+   284→    "где дешевле, и одновременно продаёт там, где дороже. Вход в позицию выполняется при расхождении цен "
+   285→    "на 0.5% и более, выход - при схождении спреда до 0.2%. Объём каждой ноги зафиксирован на уровне "
+   286→    "1000{nb}USDT, совокупная экспозиция одной сделки составляет 2000{nb}USDT. По требованию владельца "
+   287→    "стратегии финансирование (funding) в расчёт не включалось: тест изолирует чистую механику спреда и "
+   288→    "комиссионные издержки.".format(nb=NBSP)))
+   289→
+   290→story.append(Spacer(1, 6))
+   291→story.append(kpi_row([
+   292→    ("116", "сделок за 24 часа"),
+   293→    (fmt_usd(A["total_net_usd"], sign=True), "чистый результат (General)"),
+   294→    ("100%", "прибыльных сделок"),
+   295→    ("64.6%", "времени в позиции"),
+   296→]))
+   297→story.append(Spacer(1, 14))
+   298→
+   299→story.append(para(
+   300→    "За окно наблюдения с 04:14 до 04:12 МСК следующих суток (1439 минутных свечей) стратегия совершила "
+   301→    "116 полных циклов «вход-выход». Валовая прибыль от захвата спреда составила {gross}, комиссионные "
+   302→    "издержки четырёх taker-ног - {rt_a} за цикл в сценарии A (Aster, группа General, taker 0.04%) и "
+   303→    "{rt_b} в сценарии B (Aster, группа B, taker 0.1%). Чистый итог - {net_a} в сценарии A и {net_b} "
+   304→    "в сценарии B - эквивалентен примерно 25% и 18% от задействованного капитала за одни сутки. Ни одна "
+   305→    "из 116 сделок не закрылась с убытком: минимальная чистая прибыль сделки составила {worst}, "
+   306→    "максимальная - {best}.".format(
+   307→        gross=fmt_usd(A["total_gross_usd"]), rt_a=fmt_usd(1.90), rt_b=fmt_usd(3.10),
+   308→        net_a=fmt_usd(A["total_net_usd"], sign=True), net_b=fmt_usd(B["total_net_usd"], sign=True),
+   309→        worst=fmt_usd(A["worst_trade"], sign=True), best=fmt_usd(A["best_trade"], sign=True))))
+   310→
+   311→story.append(para(
+   312→    "Столь высокий результат - прямое следствие допущений «идеального исполнения», а не готовый прогноз "
+   313→    "доходности. Модель заполняет ордера по цене закрытия минутной свечи без проскальзывания, без "
+   314→    "задержек между биржами и без учёта разницы между последней сделкой и исполняемой ценой в стакане. "
+   315→    "Реальный спред между ценами покупки и продажи (bid-ask), глубина стакана тонкого актива и сетевые "
+   316→    "задержки способны поглотить значительную часть захваченных 0.3%. Раздел 7 подробно разбирает, какие "
+   317→    "издержки остались за кадром и при каком пороге входа стратегия остаётся прибыльной в реальных "
+   318→    "условиях."))
+   319→
+   320→# ================= 2. Методика =================
+   321→story += h1_block("2. Методика и параметры", para(
+   322→    "Бэктест построен на минутных свечах (close-ценах) DOODUSDT, полученных напрямую из публичных API "
+   323→    "обеих бирж: Bybit v5 (категория linear) и AsterDex (Binance-совместимый REST-интерфейс fapi). "
+   324→    "Минутные метки времени выровнены по пересечению: в расчёт вошли 1439 минут, в которых есть данные "
+   325→    "обоих рынков. Спред определяется как относительное отклонение цены Aster от цены Bybit: "
+   326→    "spread = (P<sub>aster</sub> - P<sub>bybit</sub>) / P<sub>bybit</sub> × 100%. Положительный спред "
+   327→    "означает, что Aster дороже, отрицательный - что дешевле."))
+   328→
+   329→story.append(Spacer(1, 10))
+   330→story.append(make_table(
+   331→    ["Параметр", "Значение"],
+   332→    [
+   333→        ["Инструмент", "DOODUSDT, USDT-маржированный перпетуал"],
+   334→        ["Биржи", "AsterDex (DEX, ордербук) и Bybit (CEX)"],
+   335→        ["Период", "27.10.2026 04:14 - 28.10.2026 04:12 МСК (24 часа)"],
+   336→        ["Разрешение данных", "минутные свечи, 1439 наблюдений"],
+   337→        ["Порог входа", "расхождение |спред| ≥ 0.5%"],
+   338→        ["Порог выхода", "схождение |спред| ≤ 0.2%"],
+   339→        ["Направление", "лонг дешёвой ноги, шорт дорогой ноги (market-neutral)"],
+   340→        ["Объём позиции", "1000{nb}USDT на каждую ногу (2000{nb}USDT на цикл)".format(nb=NBSP)],
+   341→        ["Комиссия Bybit, taker", "0.055% за ордер"],
+   342→        ["Комиссия Aster, taker", "сценарий A: 0.04% (General); сценарий B: 0.1% (группа B)"],
+   343→        ["Фандинг", "исключён из расчёта (по требованию)"],
+   344→        ["Проскальзывание", "не моделируется (заполнение по close минутной свечи)"],
+   345→        ["Открытая позиция в конце", "принудительное закрытие по последним ценам"],
+   346→    ],
+   347→    [0.34, 0.66]))
+   348→story.append(Spacer(1, 6))
+   349→story.append(Paragraph("Таблица 1. Параметры бэктеста", S["caption"]))
+   350→story.append(Spacer(1, 14))
+   351→
+   352→story.append(para(
+   353→    "Логика симуляции - конечный автомат с двумя состояниями. Пока позиции нет, на каждой минуте "
+   354→    "проверяется условие входа: если модуль спреда достиг 0.5%%, открываются обе ноги - лонг на бирже с "
+   355→    "меньшей ценой и шорт на бирже с большей ценой. Пока позиция открыта, проверяется условие выхода: "
+   356→    "схождение спреда обратно в коридор |спред| ≤ 0.2%% закрывает обе ноги рыночными ордерами. Одновременная "
+   357→    "работа нескольких позиций не допускается; после выхода цикл может начаться заново на той же минуте, "
+   358→    "если спред снова вышел за порог входа (в данных таких случаев не было). Прибыль цикла складывается "
+   359→    "из дохода двух ног: для лонга - рост цены инструмента, для шорта - падение; из неё вычитаются "
+   360→    "комиссии четырёх сделок."))
+   361→
+   362→story.append(para(
+   363→    "Комиссионная модель использует две оценки для Aster, потому что ставка зависит от группы контракта: "
+   364→    "для «Crypto General» документация Aster указывает taker 0.04%, для группы B (часть новых и мелких "
+   365→    "листингов) - 0.1%. Куда именно отнесён DOODUSDT в момент торговли, из открытой документации "
+   366→    "однозначно не видно, поэтому оба сценария приводятся параллельно: сценарий A даёт стоимость круга "
+   367→    "{rt_a} (четыре taker-ноги), сценарий B - {rt_b}. Комиссия Bybit фиксирована - 0.055% за ногу. "
+   368→    "Отметим, что гарантированный минимальный захват стратегии равен разнице порогов: (0.5 - 0.2)% от "
+   369→    "1000{nb}USDT = $3.00 за цикл, что покрывает комиссию сценария A с запасом $1.10 и комиссию "
+   370→    "сценария B - лишь на $0.10.".format(rt_a=fmt_usd(1.90), rt_b=fmt_usd(3.10), nb=NBSP)))
+   371→
+   372→# ================= 3. Спред =================
+   373→story += h1_block("3. Спред: данные и динамика", para(
+   374→    "За сутки спред DOODUSDT между Aster и Bybit вёл себя как устойчивая осциллирующая величина с "
+   375→    "выраженным отрицательным смещением: среднее значение составило {mean:.3f}%, медиана {median:.3f}% при "
+   376→    "стандартном отклонении {std:.3f} п.п. Экстремумы - от +{max:.3f}% (Aster дороже) до {min:.3f}% "
+   377→    "(Aster дешевле). Существенно, что коридор |спред| ≥ 0.5% наблюдался в {ge:.1f}% всех минут - больше "
+   378→    "трети суток, а зона схождения |спред| ≤ 0.2% - только {le:.1f}% минут. Иными словами, рынки "
+   379→    "значительную часть времени жили «врозь», что и создало сырьё для 116 циклов.".format(
+   380→        mean=SP["mean"], median=SP["median"], std=SP["std"], max=SP["max"], min=SP["min"],
+   381→        ge=SP["pct_time_ge_entry"], le=SP["pct_time_le_exit"])))
+   382→
+   383→story += figure(f"{ASSETS}/bt_spread.png",
+   384→                "Рис. 1. Спред DOODUSDT (Aster - Bybit) на минутных данных, 27-28.10.2026, МСК. "
+   385→                "Зелёный пунктир - пороги входа ±0.5%, красные точки - пороги выхода ±0.2%, "
+   386→                "голубая заливка - минуты, когда позиция была открыта.")
+   387→
+   388→story.append(Spacer(1, 8))
+   389→story.append(make_table(
+   390→    ["Показатель", "Значение"],
+   391→    [
+   392→        ["Максимум спреда", "+%.3f%%" % SP["max"]],
+   393→        ["Минимум спреда", "%.3f%%" % SP["min"]],
+   394→        ["Среднее", "%.3f%%" % SP["mean"]],
+   395→        ["Медиана", "%.3f%%" % SP["median"]],
+   396→        ["Стандартное отклонение", "%.3f п.п." % SP["std"]],
+   397→        ["Доля минут с |спред| ≥ 0.5%", "%.1f%%" % SP["pct_time_ge_entry"]],
+   398→        ["Доля минут с |спред| ≤ 0.2%", "%.1f%%" % SP["pct_time_le_exit"]],
+   399→        ["Сделок «лонг Aster»", "%d из %d" % (LS["long_aster"], A["n_trades"])],
+   400→        ["Сделок «шорт Aster»", "%d из %d" % (LS["short_aster"], A["n_trades"])],
+   401→    ],
+   402→    [0.5, 0.5]))
+   403→story.append(Spacer(1, 6))
+   404→story.append(Paragraph("Таблица 2. Статистика спреда за окно наблюдения", S["caption"]))
+   405→story.append(Spacer(1, 12))
+   406→
+   407→story.append(para(
+   408→    "Главная структурная особенность - асимметрия направлений: {la} из {n} сделок открыты лонгом по Aster "
+   409→    "против Bybit, и лишь {sa} - в обратную сторону. Весь день Aster в среднем был дешевле Bybit на 0.4%, "
+   410→    "и практически каждый выход спреда за -0.5% возвращался в коридор за считанные минуты. Такая "
+   411→    "устойчивость дисконта у DEX-биржи относительно CEX - типичная картина для молодых площадок: она "
+   412→    "объясняется сочетанием меньшей арбитражной активности, издержек перевода капитала между venues и "
+   413→    "различий в базовой ставке фандинга. Для стратегии это означает, что направление сделок предсказуемо, "
+   414→    "но одновременно служит напоминанием: устойчивый дисконт существует потому, что его арбитраж не "
+   415→    "бесплатен (подробнее - в разделе 7).".format(la=LS["long_aster"], n=A["n_trades"],
+   416→                                                    sa=LS["short_aster"])))
+   417→
+   418→# ================= 4. Результаты =================
+   419→story += h1_block("4. Результаты бэктеста", para(
+   420→    "Кривая накопленного чистого результата растёт почти линейно: сделок много, каждая короткая, "
+   421→    "просадки внутри дня отсутствуют, поскольку ни один цикл не закрылся в минус. К середине суток "
+   422→    "(около 13:00 МСК) накоплено ~$250 в сценарии A, к концу окна - {net_a}. В сценарии B (комиссия "
+   423→    "Aster 0.1%) итог ниже - {net_b}, причём разрыв между кривыми соответствует ровно разнице комиссий: "
+   424→    "{rt_a} за цикл против {rt_b}, умноженной на 116 циклов.".format(
+   425→        net_a=fmt_usd(A["total_net_usd"], sign=True), net_b=fmt_usd(B["total_net_usd"], sign=True),
+   426→        rt_a=fmt_usd(1.90), rt_b=fmt_usd(3.10))))
+   427→
+   428→story += figure(f"{ASSETS}/bt_equity.png",
+   429→                "Рис. 2. Накопленный чистый результат по двум сценариям комиссии Aster, "
+   430→                "1000 USDT на ногу, фандинг исключён.")
+   431→
+   432→story.append(Spacer(1, 8))
+   433→story.append(make_table(
+   434→    ["Показатель", "Сценарий A (General)", "Сценарий B (группа B)"],
+   435→    [
+   436→        ["Число сделок", "116", "116"],
+   437→        ["Прибыльных / убыточных", "116 / 0", "116 / 0"],
+   438→        ["Валовая прибыль (спред)", fmt_usd(A["total_gross_usd"]), fmt_usd(B["total_gross_usd"])],
+   439→        ["Комиссии всего", fmt_usd(A["total_fees_usd"]), fmt_usd(B["total_fees_usd"])],
+   440→        ["Чистый результат", fmt_usd(A["total_net_usd"], sign=True), fmt_usd(B["total_net_usd"], sign=True)],
+   441→        ["Средняя чистая прибыль на сделку", fmt_usd(A["avg_net_per_trade"], sign=True),
+   442→         fmt_usd(B["avg_net_per_trade"], sign=True)],
+   443→        ["Лучшая сделка", fmt_usd(A["best_trade"], sign=True), fmt_usd(A["best_trade"] - 1.20, sign=True)],
+   444→        ["Худшая сделка", fmt_usd(A["worst_trade"], sign=True), fmt_usd(A["worst_trade"] - 1.20, sign=True)],
+   445→        ["Время в позиции", "929 мин (64.6%)", "929 мин (64.6%)"],
+   446→        ["Принудительных закрытий", "0", "0"],
+   447→    ],
+   448→    [0.4, 0.3, 0.3]))
+   449→story.append(Spacer(1, 6))
+   450→story.append(Paragraph("Таблица 3. Сводные результаты бэктеста по сценариям комиссий", S["caption"]))
+   451→story.append(Spacer(1, 12))
+   452→
+   453→story.append(para(
+   454→    "Экономика отдельного цикла устроена просто и прозрачно. Валовый захват между порогами варьировался "
+   455→    "от 0.30% (минимально возможный) до 1.75% (вход на экстремуме -1.55%); в денежном выражении - от "
+   456→    "$3.00 до $15.28 на объём 1000{nb}USDT. После вычитания {rt_a} комиссий сценария A чистый диапазон "
+   457→    "составил {lo} - {hi}. Обратите внимание на нижнюю границу: она всего на 10-25 центов выше нуля в "
+   458→    "сценарии B для маргинальных сделок. Именно поэтому повышение комиссии Aster до 0.1% отбирает у "
+   459→    "стратегии почти четверть чистого результата ($139.20 за сутки), хотя число и направление сделок "
+   460→    "не меняются вовсе.".format(nb=NBSP, rt_a=fmt_usd(1.90),
+   461→                                  lo=fmt_usd(1.10, sign=True), hi=fmt_usd(13.38, sign=True))))
+   462→
+   463→# ================= 5. Анализ сделок =================
+   464→story += h1_block("5. Анализ сделок", para(
+   465→    "Средняя длительность цикла - {mean:.1f} минуты, медианная - {med:.1f} минуты; половина всех сделок "
+   466→    "завершилась за 5 минут или быстрее, а самая долгая позиция держалась 90 минут. Короткий жизненный "
+   467→    "цикл позиции - залог низкой чувствительности к фандингу: при типовых интервалах начисления 1-8 часов "
+   468→    "большинство циклов либо вообще не пересекают момент выплаты, либо пересекают один раз. Быстрые входы "
+   469→    "и выходы одновременно означают высокие требования к исполнению: 232 рыночных ордера за сутки - это "
+   470→    "примерно один ордер каждые шесть минут круглые сутки.".format(mean=DUR["mean"], med=DUR["median"])))
+   471→
+   472→story += figure(f"{ASSETS}/bt_hist.png",
+   473→                "Рис. 3. Распределение минутных значений спреда за 24 часа: максимум массы "
+   474→                "сосредоточен в зоне -0.2…-0.6%, правый хвост положительных значений короткий.")
+   475→
+   476→story.append(Spacer(1, 8))
+   477→story.append(make_table(
+   478→    ["#", "Направление", "Вход, %", "Выход, %", "Минут", "Чистая P&L"],
+   479→    [[str(t["n"]),
+   480→      "лонг Aster" if t["dir"] == "long_aster" else "шорт Aster",
+   481→      "%.3f" % t["spread_in"], "%.3f" % t["spread_out"],
+   482→      str(t["dur"]), fmt_usd(t["net"], sign=True)] for t in TOP5],
+   483→    [0.08, 0.26, 0.16, 0.16, 0.14, 0.2]))
+   484→story.append(Spacer(1, 6))
+   485→story.append(Paragraph("Таблица 4. Пять лучших сделок бэктеста (сценарий A)", S["caption"]))
+   486→story.append(Spacer(1, 12))
+   487→
+   488→story.append(para(
+   489→    "Лучшие сделки объединяет одна черта: вход на резких проколах спреда ниже -1.0% с быстрым возвратом. "
+   490→    "Такие проколы обычно вызваны крупным рыночным ордером на одной из площадок, который временно сдвигает "
+   491→    "цену относительно другой биржи. Сделка №44 показательна: спред -1.55% схлопнулся до -0.05% всего за "
+   492→    "одну минуту, принеся {best} чистыми. В реальном исполнении именно такие сделки наиболее уязвимы: пока "
+   493→    "рыночный ордер объёмом 1000{nb}USDT дойдёт до стакана тонкой монеты, цена «прокола» может уйти, а "
+   494→    "фактическая цена заполнения окажется заметно хуже свечной.".format(best=fmt_usd(13.38, sign=True),
+   495→                                                                          nb=NBSP)))
+   496→
+   497→# ================= 6. Чувствительность =================
+   498→story += h1_block("6. Чувствительность к порогам", para(
+   499→    "Чтобы оценить устойчивость результата к выбору параметров, прогон выполнен на сетке порогов: вход "
+   500→    "0.4-1.0% с шагом 0.2 п.п., выход 0.1-0.3%. Ниже приведены чистый результат (сценарий A) и число "
+   501→    "совершённых циклов для каждой комбинации."))
+   502→
+   503→grid_rows = []
+   504→for e in SEN["entries"]:
+   505→    row = ["%.1f%%" % e]
+   506→    for x in SEN["exits"]:
+   507→        net = SEN["net"]["%s|%s" % (e, x)]
+   508→        cnt = SEN_CNT["%s|%s" % (e, x)]
+   509→        row.append("%s<br/><font size=7.5 color='#5a7a96'>%d цикл.</font>" % (fmt_usd(net, sign=True), cnt))
+   510→    grid_rows.append(row)
+   511→story.append(Spacer(1, 10))
+   512→story.append(make_table(
+   513→    ["Вход \\ Выход", "выход 0.1%", "выход 0.2%", "выход 0.3%"],
+   514→    grid_rows,
+   515→    [0.25, 0.25, 0.25, 0.25]))
+   516→story.append(Spacer(1, 6))
+   517→story.append(Paragraph("Таблица 5. Чистый результат (сценарий A) и число циклов на сетке порогов", S["caption"]))
+   518→story.append(Spacer(1, 12))
+   519→
+   520→story.append(para(
+   521→    "Три наблюдения. Первое: выбранная комбинация 0.5/0.2 почти оптимальна - максимум достигается лишь "
+   522→    "на один шаг правее, при выходе 0.3% ({best_cell}), потому что более ранний выход освобождает капитал "
+   523→    "и увеличивает число циклов со 116 до 167, что компенсирует снижение захвата с 0.3% до 0.2% на цикл. "
+   524→    "Второе: результат стабилен в широком диапазоне входов 0.4-0.6% - все девять комбинаций этого блока "
+   525→    "дают от {lo} до {hi}. Третье: высокие пороги входа 0.8-1.0% проигрывают вдвое-втрое: сделок мало "
+   526→    "(23-65 за сутки), и редкость входов не компенсирует выросший захват. Стратегия в этих данных живёт "
+   527→    "за счёт частоты, а не величины одиночного спреда.".format(
+   528→        best_cell=fmt_usd(575.93, sign=True), lo=fmt_usd(472.32, sign=True),
+   529→        hi=fmt_usd(575.93, sign=True))))
+   530→
+   531→# ================= 7. Ограничения =================
+   532→story += h1_block("7. Ограничения и риски реального исполнения", para(
+   533→    "Полученные цифры следует читать как верхнюю границу возможностей стратегии в идеальных условиях, "
+   534→    "а не как ожидаемый доход. Ниже перечислены пять групп издержек и рисков, которые бэктест "
+   535→    "сознательно не учитывает, и их влияние на экономику цикла."))
+   536→
+   537→story.append(Paragraph("<b>1. Проскальзывание и спред bid-ask.</b> Модель заполняет обе ноги по одной "
+   538→    "цене закрытия минуты. Реально каждая из четырёх ног исполняется рыночным ордером против стакана: "
+   539→    "покупка по ask, продажа по bid. Для смежного актива ERA при $500 на ногу суммарное проскальзывание "
+   540→    "круга оценивалось в ~0.52%, при $5000 - в 2.02%; для 1000{nb}USDT на ногу разумная оценка - "
+   541→    "0.5-0.8% за круг. Это в полтора-два раза больше всего валового захвата стратегии (0.3%), то есть "
+   542→    "с учётом слиппеджа типичный цикл при пороге 0.5/0.2 становится убыточным на 0.4-0.7%.".format(nb=NBSP),
+   543→    S["body"]))
+   544→story.append(Spacer(1, 6))
+   545→story.append(Paragraph("<b>2. Латентность и внутриминутная траектория.</b> Минутная свеча не показывает, "
+   546→    "в какой момент внутри минуты спред коснулся порога и успел ли он продержаться до одновременного "
+   547→    "исполнения обеих ног. При задержке 0.5-2 секунды между биржами цена второй ноги может отъехать на "
+   548→    "несколько базисных пунктов - на тонком рынке и это заметно. Кроме того, между сигналом и заполнением "
+   549→    "обе ноги исполняются не синхронно: окно «нога-в-одиночестве» - это прямой ценовой риск.", S["body"]))
+   550→story.append(Spacer(1, 6))
+   551→story.append(Paragraph("<b>3. Stale prices на DEX.</b> Цена last trade на молодой DEX-площадке может "
+   552→    "обновляться редко: «свежая» минутная цена Aster иногда отражает одну сделку малым объёмом. "
+   553→    "Исполняемая цена для 433 тысяч DOOD (~1000 USDT) определяется глубиной стакана, а не последней "
+   554→    "сделкой. Устойчивый средний дисконт Aster в -0.42% как раз и говорит о наличии структурных "
+   555→    "фрикций, которые не дают арбитражёрам его закрыть.", S["body"]))
+   556→story.append(Spacer(1, 6))
+   557→story.append(Paragraph("<b>4. Фандинг исключён.</b> По требованию владельца funding не учитывался. Для "
+   558→    "позиций со средней длительностью 8 минут влияние обычно мало (0-1 начисления за цикл), однако на "
+   559→    "мем-активах ставки бывают двузначными в годовом выражении и меняют знак; при отрицательном фандинге "
+   560→    "шорт-нога платит лонгу, что напрямую уменьшает чистый результат. Перед боевым запуском фандинг "
+   561→    "стоит вернуть в модель хотя бы фильтром «не открывать за N минут до начисления».", S["body"]))
+   562→story.append(Spacer(1, 6))
+   563→story.append(Paragraph("<b>5. Специфика DEX-исполнения.</b> На Aster добавляются издержки, которых нет "
+   564→    "у CEX-пары: комиссии сети при переводе маржи, необходимость держать запас USDT под оба плеча, "
+   565→    "механизмы ADL и ликвидаций при изолированной марже. Ни одна из этих статей не учтена; каждая "
+   566→    "съедает доли процента с оборота при активной торговле 116 циклов в сутки.", S["body"]))
+   567→story.append(Spacer(1, 10))
+   568→
+   569→story.append(para(
+   570→    "Сводная оценка: чтобы цикл оставался безубыточным при taker-исполнении и реалистичном "
+   571→    "проскальзывании 0.5-0.8% за круг, порог входа должен быть не ниже примерно 1.2-1.5% при выходе "
+   572→    "0.2-0.3%, либо исполнение следует перевести на лимитные ордера (maker), которые срезают комиссию "
+   573→    "в 2.5 раза и устраняют большую часть слиппеджа ценой риска незаполнения одной из ног. Для сравнения: "
+   574→    "в текущих данных порог 1.0% давал бы лишь 23-28 циклов в сутки - доходность упала бы на порядок, "
+   575→    "но именно такая логика ближе к реальности."))
+   576→
+   577→# ================= 8. Выводы =================
+   578→story += h1_block("8. Выводы и следующие шаги", para(
+   579→    "Логика стратегии на данных подтверждается: за сутки спред DOODUSDT между Aster и Bybit 36% времени "
+   580→    "находился за порогом 0.5%, все 116 циклов завершились схождением до 0.2% и в плюс, чистый результат "
+   581→    "после комиссий - {net_b}-{net_a} в зависимости от тарифной группы Aster. Параметры 0.5/0.2 оказались "
+   582→    "близки к оптимуму сетки, а робастность в диапазоне входов 0.4-0.6% говорит о том, что стратегия не "
+   583→    "подгонялась под единичный удачный эпизод.".format(
+   584→        net_b=fmt_usd(B["total_net_usd"], sign=True), net_a=fmt_usd(A["total_net_usd"], sign=True))))
+   585→
+   586→story.append(para(
+   587→    "Одновременно тест зафиксировал главный риск: при захвате 0.3% за цикл любой реалистичный "
+   588→    "слиппедж перевешивает валовую прибыль. Практическая ценность бэктеста - не цифра доходности, а "
+   589→    "подтверждение, что спред живёт, часто возвращается и генерирует десятки циклов в сутки. Поэтому "
+   590→    "разумная последовательность действий на пути к боевому боту выглядит так:"))
+   591→
+   592→for b in [
+   593→    "запустить бумажную торговлю с моделью исполнения по глубине стакана (скользящий объём 1000 USDT по bid/ask) и логировать фактические цены заполнения против свечных;",
+   594→    "протестировать maker-исполнение: лимитные заявки на обеих ногах с отменой по таймауту - сравнить долю незаполненных циклов с экономией комиссии;",
+   595→    "вернуть фандинг в модель как фильтр входа и как статью P&L, собрав историю ставок Aster/Bybit по DOODUSDT;",
+   596→    "поднять порог входа до 0.8-1.2% для taker-сценария либо оставить 0.5% только для maker-версии;",
+   597→    "ограничить частоту: лимит на число входов в час и пауза после серии циклов снижают износ капитала комиссиями и газом.",
+   598→    "вести журнал расхождений «сигнал - исполнение» по каждой ноге: именно этот лог покажет фактический слиппедж и определит реальный безубыточный порог.",
+   599→]:
+   600→    story.append(Paragraph(b, S["bullet"], bulletText="•"))
+   601→
+   602→story.append(Spacer(1, 8))
+   603→story.append(para(
+   604→    "Следующий естественный шаг - недельно-месячный бэктест той же логики на DOODUSDT и 2-3 соседних "
+   605→    "парах, чтобы отличить устойчивый режим «рынки живут врозь» от разового эпизода 27-28 октября. "
+   606→    "Для бумажного прогона заранее задаётся критерий перехода к реальному объёму: если за семь дней "
+   607→    "фактический чистый захват после всех издержек удерживается не ниже 0.20-0.25% на цикл, а доля "
+   608→    "незаполненных maker-заявок не превышает трети циклов, стратегию можно выводить на малый боевой "
+   609→    "объём с жёстким лимитом риска на ногу. Если нет - порог входа поднимается до уровня, который "
+   610→    "подскажет журнал расхождений, либо пара признаётся слишком тонкой для автоматизации."))
+   611→
+   612→# ---------------- build ----------------
+   613→doc = ReportDoc(OUT, pagesize=A4,
+   614→                leftMargin=MARGIN, rightMargin=MARGIN,
+   615→                topMargin=TOP_MARGIN, bottomMargin=BOTTOM_MARGIN,
+   616→                title="Бэктест спред-арбитража DOODUSDT (AsterDex / Bybit)",
+   617→                author="Z.ai", creator="Z.ai",
+   618→                subject="Суточный бэктест межбиржевой спред-стратегии на перпетуале DOODUSDT")
+   619→doc.multiBuild(story)
+   620→print("body built:", OUT)
+   621→

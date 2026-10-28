@@ -1,0 +1,42 @@
+{
+ "symbol": "ERAUSDT",
+ "ts": 1793178155508,
+ "trade_usd": 1000.0,
+ "venues": {
+  "aster": {
+   "best_bid": 0.08241,
+   "best_ask": 0.08287,
+   "mid": 0.08263999999999999,
+   "top_spread_pct": 0.5566311713455979,
+   "buy_vwap_1000": 0.0829952055716,
+   "sell_vwap_1000": 0.0821383753422,
+   "buy_filled_usd": 1000.0,
+   "sell_filled_usd": 1000.0,
+   "buy_slip_pct": 0.4298228117134737,
+   "sell_slip_pct": 0.6069998279283486
+  },
+  "bybit": {
+   "best_bid": 0.08327,
+   "best_ask": 0.08331,
+   "mid": 0.08329,
+   "top_spread_pct": 0.04802497298595074,
+   "buy_vwap_1000": 0.08336809998469999,
+   "sell_vwap_1000": 0.08321486031709999,
+   "buy_filled_usd": 1000.0,
+   "sell_filled_usd": 1000.0,
+   "buy_slip_pct": 0.09376874138550409,
+   "sell_slip_pct": 0.09021453103615819
+  }
+ },
+ "pairs": {
+  "long_aster_short_bybit": {
+   "gross_executable_pct": 0.2647,
+   "net_edge_pct": 0.0747
+  },
+  "long_bybit_short_aster": {
+   "gross_executable_pct": -1.4751,
+   "net_edge_pct": -1.6651
+  },
+  "fee_round_trip_pct": 0.19
+ }
+}
