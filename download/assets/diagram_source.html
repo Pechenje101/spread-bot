@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { width: 1240px; background: #ffffff; font-family: 'DejaVu Sans', 'Noto Sans', sans-serif; }
+  .canvas { width: 1240px; padding: 26px 30px 30px; background: #ffffff; }
+  .row { display: flex; align-items: stretch; gap: 18px; }
+  .leg { flex: 1 1 0; border: 1.6px solid #2d7ab3; border-radius: 8px; background: #eef3fa; padding: 16px 18px; }
+  .leg h4 { font-size: 15px; color: #1a4a7a; margin-bottom: 8px; letter-spacing: 0.3px; }
+  .leg .px { font-size: 12.5px; color: #5a7a96; line-height: 1.5; }
+  .leg .act { font-size: 14px; color: #142840; margin-top: 8px; font-weight: bold; }
+  .mid { flex: 0 0 300px; display: flex; flex-direction: column; gap: 12px; justify-content: center; }
+  .cond { border: 1.4px dashed #2d7ab3; border-radius: 8px; background: #f5f8fc; padding: 12px 14px; text-align: center; }
+  .cond b { display: block; font-size: 13.5px; color: #1a4a7a; margin-bottom: 4px; }
+  .cond span { font-size: 11.5px; color: #5a7a96; line-height: 1.45; }
+  .arrowcol { flex: 0 0 34px; display: flex; align-items: center; justify-content: center; }
+  .arrowcol svg { width: 30px; height: 30px; }
+  .bottom { margin-top: 18px; display: flex; gap: 18px; }
+  .exit { flex: 1.2; border: 1.6px solid #3a7a5f; border-radius: 8px; background: #f0f7f3; padding: 14px 18px; }
+  .exit b { font-size: 14.5px; color: #2c5e48; display: block; margin-bottom: 6px; }
+  .exit span { font-size: 12.5px; color: #142840; line-height: 1.55; }
+  .formula { flex: 1; border: 1.4px solid #c0d0e2; border-radius: 8px; background: #f5f8fc; padding: 14px 18px; text-align: center; }
+  .formula b { font-size: 14px; color: #1a4a7a; display: block; margin-bottom: 6px; }
+  .formula span { font-size: 13px; color: #142840; }
+</style>
+</head>
+<body>
+<div class="canvas">
+  <div class="row">
+    <div class="leg">
+      <h4>Биржа А — монета дешевле (пример: Gate, ERA)</h4>
+      <div class="px">Открываем LONG на весь объём ноги.<br>Фандинг: лонг получает, если ставка отрицательная.</div>
+      <div class="act">Действие: купить фьючерс по рынку / лимиткой</div>
+    </div>
+    <div class="arrowcol">
+      <svg viewBox="0 0 30 30"><path d="M2 15 h20 M16 8 l7 7 -7 7" stroke="#2d7ab3" stroke-width="2" fill="none" stroke-linecap="round"/></svg>
+    </div>
+    <div class="mid">
+      <div class="cond">
+        <b>Условие входа</b>
+        <span>спред между биржами ≥ порога<br>(издержки × 1.5–2)</span>
+      </div>
+      <div class="cond">
+        <b>Позиция хеджирована</b>
+        <span>направление цены ERA не важно —<br>P&amp;L зависит только от сходимости спреда</span>
+      </div>
+    </div>
+    <div class="arrowcol">
+      <svg viewBox="0 0 30 30"><path d="M2 15 h20 M16 8 l7 7 -7 7" stroke="#2d7ab3" stroke-width="2" fill="none" stroke-linecap="round"/></svg>
+    </div>
+    <div class="leg">
+      <h4>Биржа Б — монета дороже (пример: Bybit, ERA)</h4>
+      <div class="px">Открываем SHORT на тот же объём.<br>Фандинг: шорт платит, если ставка отрицательная.</div>
+      <div class="act">Действие: продать фьючерс по рынку / лимиткой</div>
+    </div>
+  </div>
+  <div class="bottom">
+    <div class="exit">
+      <b>Выход: спред сошёлся до целевого уровня</b>
+      <span>Закрываем обе ноги одновременно. Разница цен зафиксирована в момент входа и не зависит от тренда монеты. Главные риски: дальнейшее расхождение спреда, фандинг обеих ног, проскальзывание на тонком стакане.</span>
+    </div>
+    <div class="formula">
+      <b>Итог круговой сделки</b>
+      <span>P&amp;L = (спред на входе − спред на выходе)<br>− комиссии 4 ног − проскальзывание − фандинг</span>
+    </div>
+  </div>
+</div>
+</body>
+</html>
