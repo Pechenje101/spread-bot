@@ -1,0 +1,11 @@
+=== check SOL on aster ↔ hyperliquid (trade_usd=1000, entry_thr=0.50%) ===
+  [aster] book            : ok — bid 103.14 / ask 103.15 (50x50 levels)
+  [aster] depth ±0.3%     : asks $4300336 / bids $3750231 (need ≥ $1000 per leg)
+  [aster] rules           : min notional $5, qty precision 2 dp
+  [hyperliquid] book            : ok — bid 103.17 / ask 103.18 (20x20 levels)
+  [hyperliquid] depth ±0.3%     : asks $5910626 / bids $6727663 (need ≥ $1000 per leg)
+  [hyperliquid] rules           : min notional $10, qty precision 2 dp
+  [signal] long@aster / short@hyperliquid | gross 0.0194% | net_edge -0.1506%
+--------------------------------------------------------------------
+VERDICT: OK — coin is tradeable; bot WAITs (net_edge -0.1506% < 0.50%)
+(exit threshold 0.20% — applies once a position is open)

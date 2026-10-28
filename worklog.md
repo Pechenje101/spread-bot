@@ -1,4 +1,23 @@
 ---
+Task ID: 4
+Agent: Z.ai (main)
+Task: Свобода выбора монет — мультисимвольный watchlist + pre-flight проверка любой монеты.
+
+Work Log:
+- run_spread_convergence.py: _resolve_bases() — конфиг-поле symbols:[...] (список любых монет) с fallback на одиночный symbol; entry-pass сканирует ВЕСЬ список за цикл (каждый символ в try/except — чужой символ не валит цикл), открытая пара по символу -> skip (нет двойной экспозиции), триггеры сортируются по net_edge desc, открытие лучших пока есть слоты maxConcurrentPairs; journal: signals[] + entries[] вместо одиночных signal/entry
+- cli/spread_trade.py: команда check-symbol --symbol <ТИКЕР> — pre-flight любой монеты на паре бирж: стакан (листинг/пустота), глубина ±0.3% vs trade_usd, правила биржи (min notional, точность qty), живой сигнал production-путём; вердикт READY / OK-WAIT / CAUTION / NOT TRADEABLE с причиной; cmd_signal теперь по всем монетам watchlist; cmd_open --symbol для конкретной монеты
+- templates (оба): symbols[] + _symbolsNote (как выбирать, как проверять), symbol как резерв; aster_hl default watchlist SOL/DOGE/AAVE
+- Тесты: +8 hermetic (resolve_bases dedup/fallback, best-edge-first, skip при открытой позиции, max_concurrent, плохой символ не валит цикл, depth_shortfall не открывает, back-compat одиночного symbol) — сьют 26/26, полный upstream 387/387 PASS
+- Live-проверка: runner symbols=['SOL','DOGE','AAVE'] (3 сигнала в journal за цикл), signal CLI по всем монетам, check-symbol HYPE -> OK-WAIT (net_edge -0.105% < 0.5%), check-symbol DOOD на aster_hl -> NOT TRADEABLE (пустой стакан HL), open --symbol DOGE dry-run + close --all
+- Выявлен артефакт отображения чата: последовательность "[h" в выводе съедается терминалом чата (ANSI cursor-home); байты в файле корректны (проверено od), бага в боте нет
+- README_SPREAD_RU.md: раздел «Выбор монет: любой тикер + watchlist», строка symbols в таблице конфига, обновлённые CLI-примеры; zip пересобран (282 файла)
+
+Stage Summary:
+- Монеты полностью в руках пользователя: symbols[] (любой набор, бот сканирует все и берёт лучшие по edge) или одиночный symbol; проверка любой монеты до добавления через check-symbol (NOT TRADEABLE отсекает мёртвые/отсутствующие)
+- Семантика: 1 символ = максимум 1 открытая пара; всего не более maxConcurrentPairs; открытие best-edge-first
+- Обратная совместимость: старые конфиги с одиночным symbol работают без изменений (387/387)
+
+---
 Task ID: 3
 Agent: Z.ai (main)
 Task: Добавить подключение бирж Aster и Hyperliquid к spread-боту.
