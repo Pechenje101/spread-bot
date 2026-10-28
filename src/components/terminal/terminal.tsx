@@ -22,6 +22,8 @@ import { SettingsPanel } from "./settings-panel";
 import { PositionsPanel } from "./positions-panel";
 import { ExportConfigDialog } from "./export-dialog";
 import { ConnectionsDialog } from "./connections-dialog";
+import { liveQuotes, useLiveQuotes } from "@/lib/quotes-ws";
+import { computeEntrySignal, computeExitSignal, decideEntry } from "@/lib/signal";
 import type {
   PositionRow,
   StateResponse,
@@ -62,6 +64,126 @@ export function Terminal() {
   const seenActions = useRef<Set<string>>(new Set());
 
   activeSymbolRef.current = activeSymbol;
+
+  // ── live WS quotes (quotes-ws mini-service) ──
+  const liveVenues = useMemo(
+    () => (settings ? [settings.venueA, settings.venueB] : []),
+    [settings]
+  );
+  const liveBases = useMemo(
+    () => [...new Set([...(settings?.symbols ?? []), ...openPositions.map((p) => p.symbol)])],
+    [settings, openPositions]
+  );
+  const liveVersion = useLiveQuotes(liveVenues, liveBases);
+
+  // Живой оверлей: сигнал по WS-стаканам (та же математика, что и на сервере),
+  // позиция/action наследуются от последнего серверного тика. Пока WS-стакана
+  // нет (биржа не поддерживается / сервис лежит) — показывается REST-снапшот.
+  const liveOverlay = useMemo(() => {
+    const out: Record<string, SymbolSnapshot> = {};
+    if (!settings) return out;
+    const venueA = settings.venueA;
+    const venueB = settings.venueB;
+    for (const base of liveBases) {
+      const ea = liveQuotes.bookFor(venueA, base);
+      const eb = liveQuotes.bookFor(venueB, base);
+      if (!ea || !eb) continue;
+      const sigFull = computeEntrySignal(ea.book, eb.book, venueA, venueB, {
+        tradeUsd: settings.tradeUsdPerPair,
+        feeA: settings.feeA,
+        feeB: settings.feeB,
+        slippageBufferPct: settings.slippageBufferPct,
+        fundingBufferPct: settings.fundingBufferPct,
+      });
+      if (!sigFull.ok) continue;
+      const prev = snapshots.find((s) => s.symbol === base);
+      const snap: SymbolSnapshot = {
+        symbol: base,
+        ok: true,
+        venueA,
+        venueB,
+        quoteSource: "ws",
+        bookA: { bid: ea.book.bids[0][0], ask: ea.book.asks[0][0] },
+        bookB: { bid: eb.book.bids[0][0], ask: eb.book.asks[0][0] },
+        sig: {
+          longVenue: sigFull.longVenue,
+          shortVenue: sigFull.shortVenue,
+          grossEntrySpreadPct: sigFull.grossEntrySpreadPct,
+          netEdgePct: sigFull.netEdgePct,
+          roundtripFeePct: sigFull.roundtripFeePct,
+          depthShortfall: sigFull.depthShortfall,
+          qtyBaseTarget: sigFull.qtyBaseTarget,
+          longEntryPrice: sigFull.longEntryPrice,
+          shortEntryPrice: sigFull.shortEntryPrice,
+          longWorstPrice: sigFull.longWorstPrice,
+          shortWorstPrice: sigFull.shortWorstPrice,
+        },
+        entry: decideEntry(sigFull, settings.entryThresholdPct),
+        position: prev?.position,
+        action: prev?.action,
+      };
+      // живой выход/PnL по открытой позиции (та же математика, что в tick())
+      const row = openPositions.find(
+        (p) =>
+          p.symbol === base &&
+          ((p.venueLong === venueA && p.venueShort === venueB) ||
+            (p.venueLong === venueB && p.venueShort === venueA))
+      );
+      if (row) {
+        const bookLong = row.venueLong === venueA ? ea.book : eb.book;
+        const bookShort = row.venueLong === venueA ? eb.book : ea.book;
+        const exit = computeExitSignal(
+          { qtyBase: row.qtyBase, entrySpreadPct: row.entrySpreadPct },
+          bookLong,
+          bookShort
+        );
+        if (exit.ok) {
+          const feeLong = ((row.venueLong === venueA ? settings.feeA : settings.feeB) || 0) / 100;
+          const feeShort = ((row.venueShort === venueA ? settings.feeA : settings.feeB) || 0) / 100;
+          const feesClose =
+            row.qtyBase * exit.longExitPrice * feeLong +
+            row.qtyBase * exit.shortExitPrice * feeShort;
+          const unrl =
+            row.qtyBase * (exit.longExitPrice - row.entryLongPrice) +
+            row.qtyBase * (row.entryShortPrice - exit.shortExitPrice) -
+            row.feesOpenUsd -
+            feesClose;
+          const holdMinutes = (Date.now() - new Date(row.openedAt).getTime()) / 60000;
+          const stopHit =
+            settings.stopLossWidenPct > 0 &&
+            sigFull.grossEntrySpreadPct >= row.entrySpreadPct + settings.stopLossWidenPct;
+          const holdHit = settings.maxHoldMinutes > 0 && holdMinutes >= settings.maxHoldMinutes;
+          const exitNow = exit.exitSpreadPct <= settings.exitThresholdPct;
+          snap.position = {
+            id: row.id,
+            openedAt: row.openedAt,
+            holdMinutes: Math.round(holdMinutes * 10) / 10,
+            entrySpreadPct: row.entrySpreadPct,
+            entryNetEdgePct: row.entryNetEdgePct,
+            unrealizedPnlUsd: unrl,
+            unrealizedPct: Math.round((unrl / Math.max(1, row.tradeUsd * 2)) * 1e6) / 1e6,
+            exitSpreadPct: exit.exitSpreadPct,
+            exit: exitNow || stopHit || holdHit,
+            longExitPrice: exit.longExitPrice,
+            shortExitPrice: exit.shortExitPrice,
+          };
+        }
+      }
+      out[base] = snap;
+    }
+    return out;
+  }, [liveVersion, settings, snapshots, openPositions, liveBases]);
+
+  // возраст котировок активной пары (для бейджа WS в мониторе)
+  const wsFeedAgeMs = useMemo(() => {
+    const sym = activeSymbol || liveBases[0];
+    if (!settings || !sym) return null;
+    const ea = liveQuotes.bookFor(settings.venueA, sym);
+    const eb = liveQuotes.bookFor(settings.venueB, sym);
+    if (!ea || !eb) return null;
+    const now = Date.now();
+    return Math.max(now - ea.localMs, now - eb.localMs);
+  }, [liveVersion, settings, activeSymbol, liveBases]);
 
   // ── initial state load ──
   const loadState = useCallback(async (selectFirst = false) => {
@@ -232,6 +354,49 @@ export function Terminal() {
     };
   }, [loadState, pollMs, paused]);
 
+  // ── WS-поток: точки графиков ~1 Гц (между серверными тиками) ──
+  const lastWsPush = useRef(0);
+  useEffect(() => {
+    if (!settings || paused || document.hidden) return;
+    const now = Date.now();
+    if (now - lastWsPush.current < 1000) return;
+    lastWsPush.current = now;
+    const sym = activeSymbolRef.current || settings.symbols[0];
+    const o = liveOverlay[sym];
+    if (o?.ok && o.sig) {
+      setChart((prev) =>
+        [
+          ...prev,
+          {
+            t: now,
+            gross: o.sig!.grossEntrySpreadPct,
+            net: o.sig!.netEdgePct,
+            pxA: midOf(o.bookA),
+            pxB: midOf(o.bookB),
+          },
+        ].slice(-MAX_CHART)
+      );
+    }
+    setHistories((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const [base, s] of Object.entries(liveOverlay)) {
+        if (!s.ok || !s.sig) continue;
+        const arr = next[base] ? [...next[base]] : [];
+        arr.push({
+          t: now,
+          gross: s.sig.grossEntrySpreadPct,
+          net: s.sig.netEdgePct,
+          pxA: midOf(s.bookA),
+          pxB: midOf(s.bookB),
+        });
+        next[base] = arr.slice(-SCREENER_MAX);
+        changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [liveVersion, liveOverlay, settings, paused]);
+
   // ── маркеры входа/выхода позиций по активной монете (для графиков) ──
   const chartMarkers = useMemo<ChartMarker[]>(() => {
     const sym = activeSymbol;
@@ -353,6 +518,20 @@ export function Terminal() {
 
   const mode = settings?.mode ?? "demo";
 
+  // merged: живые WS-снапшоты перекрывают REST-снапшоты тика
+  const mergedSnapshots = useMemo(() => {
+    const out: SymbolSnapshot[] = [];
+    const seen = new Set<string>();
+    for (const s of snapshots) {
+      out.push(liveOverlay[s.symbol] ?? s);
+      seen.add(s.symbol);
+    }
+    for (const [base, s] of Object.entries(liveOverlay)) {
+      if (!seen.has(base)) out.push(s);
+    }
+    return out;
+  }, [snapshots, liveOverlay]);
+
   return (
     <div className="min-h-screen flex flex-col">
       {/* ── Header ── */}
@@ -453,7 +632,7 @@ export function Terminal() {
           <div className="order-2 lg:order-1 min-w-0">
             <SettingsPanel
               settings={settings ?? undefined}
-              snapshots={snapshots}
+              snapshots={mergedSnapshots}
               activeSymbol={activeSymbol}
               onSelectSymbol={selectSymbol}
               onSaved={() => loadState()}
@@ -461,7 +640,7 @@ export function Terminal() {
           </div>
           <div className="order-1 lg:order-2 min-w-0 flex flex-col gap-4">
             <Monitor
-              snapshot={snapshots.find((s) => s.symbol === activeSymbol) ?? snapshots[0]}
+              snapshot={liveOverlay[activeSymbol] ?? snapshots.find((s) => s.symbol === activeSymbol) ?? snapshots[0]}
               settings={settings ?? undefined}
               chart={chart}
               markers={chartMarkers}
@@ -474,10 +653,11 @@ export function Terminal() {
               onTogglePause={() => setPaused((p) => !p)}
               pollMs={pollMs}
               onPollMsChange={setPollMs}
+              wsFeedAgeMs={wsFeedAgeMs}
             />
             <ScreenerPanel
               settings={settings ?? undefined}
-              snapshots={snapshots}
+              snapshots={mergedSnapshots}
               histories={histories}
               activeSymbol={activeSymbol}
               onSelectSymbol={selectSymbol}
@@ -488,7 +668,7 @@ export function Terminal() {
               account={account ?? undefined}
               openPositions={openPositions}
               closedPositions={closedPositions}
-              snapshots={snapshots}
+              snapshots={mergedSnapshots}
               busyCloseId={busyCloseId}
               onClose={(id) => closeSpread(id)}
               onSelectSymbol={selectSymbol}
@@ -505,7 +685,7 @@ export function Terminal() {
             Мониторинг активен, пока открыта вкладка.
           </span>
           <span className="num">
-            live-графики · tick {Math.round(pollMs / 1000)} с{paused ? " · ПАУЗА" : ""} · book limit 50 · сигналы только по ask/bid, никогда last/mark
+            live-графики · WS-стаканы + tick {Math.round(pollMs / 1000)} с{paused ? " · ПАУЗА" : ""} · book limit 50 · сигналы только по ask/bid, никогда last/mark
           </span>
         </div>
       </footer>

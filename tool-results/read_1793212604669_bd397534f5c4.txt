@@ -1,0 +1,783 @@
+     1→     1→#!/usr/bin/env python3
+     2→     2→"""Live WebSocket order books — real-time quote cache for the signal layer.
+     3→     3→
+     4→     4→Maintains L2 books for the watchlist from exchange WS streams so the strategy
+     5→     5→loop reads books from memory (sub-ms freshness after each update) instead of a
+     6→     6→REST round-trip (~300-800ms) on every cycle.
+     7→     7→
+     8→     8→Design:
+     9→     9→  - One connection per VENUE (multiple symbols on the same socket), one daemon
+    10→    10→    thread per venue. Delta-style streams (bybit/binance/aster/okx/bitget) keep
+    11→    11→    a local book in sync from a REST snapshot + deltas; hyperliquid pushes a
+    12→    12→    full book on every message.
+    13→    13→  - Sequence continuity is enforced: a gap marks the book for resync (fresh
+    14→    14→    REST snapshot / reconnect). Stale books (no updates for ws_max_stale_sec)
+    15→    15→    are not served — callers fall back to REST transparently.
+    16→    16→  - `fetch_books()` (market/spread_signal.py) consults this cache first; every
+    17→    17→    failure mode degrades to the existing REST path, so the strategy logic is
+    18→    18→    unchanged.
+    19→    19→
+    20→    20→Supported WS venues: bybit, binance, aster, okx, bitget, hyperliquid.
+    21→    21→lighter / edgex / dydx have no connector yet and always go through REST.
+    22→    22→
+    23→    23→All exchanges here are public market-data streams: no API keys are used.
+    24→    24→"""
+    25→    25→
+    26→    26→from __future__ import annotations
+    27→    27→
+    28→    28→import json
+    29→    29→import sys
+    30→    30→import threading
+    31→    31→import time
+    32→    32→from pathlib import Path
+    33→    33→from typing import Any
+    34→    34→from urllib.parse import quote as urlquote
+    35→    35→
+    36→    36→SCRIPTS_DIR = Path(__file__).resolve().parent.parent
+    37→    37→if str(SCRIPTS_DIR) not in sys.path:
+    38→    38→    sys.path.insert(0, str(SCRIPTS_DIR))
+    39→    39→
+    40→    40→from market.futures_depth import _okx_ctval_map  # noqa: E402
+    41→    41→from venues.http_util import http_get_json  # noqa: E402
+    42→    42→
+    43→    43→WS_VENUES = frozenset(
+    44→    44→    {"bybit", "binance", "aster", "okx", "bitget", "hyperliquid"}
+    45→    45→)
+    46→    46→
+    47→    47→# How often a broken/desynced book may trigger a REST re-snapshot (per book).
+    48→    48→RESYNC_MIN_INTERVAL_SEC = 2.0
+    49→    49→
+    50→    50→# binance REST lastUpdateId is in sync with the WS id space → strict chaining;
+    51→    51→# aster's REST depth lags its WS feed (ids are ~10k behind), so a straddling
+    52→    52→# event can never be guaranteed → relaxed mode: accept the first newer event
+    53→    53→# as the new chain head (without applying it) and reseed periodically to heal
+    54→    54→# the tiny drift between snapshot and chain head.
+    55→    55→STRICT_CHAIN = {"binance": True, "aster": False}
+    56→    56→RELAXED_RESEED_SEC = 60.0
+    57→    57→
+    58→    58→_KEEPALIVE_SEC = {"bybit": 18.0, "okx": 25.0, "bitget": 25.0, "hyperliquid": 45.0}
+    59→    59→
+    60→    60→_WS_URLS = {
+    61→    61→    "bybit": "wss://stream.bybit.com/v5/public/linear",
+    62→    62→    "binance": "wss://fstream.binance.com/stream",
+    63→    63→    "aster": "wss://fstream.asterdex.com/stream",
+    64→    64→    "okx": "wss://ws.okx.com/ws/v5/public",
+    65→    65→    "bitget": "wss://ws.bitget.com/v2/ws/public",
+    66→    66→    "hyperliquid": "wss://api.hyperliquid.xyz/ws",
+    67→    67→}
+    68→    68→
+    69→    69→
+    70→    70→def _now_ms() -> int:
+    71→    71→    return int(time.time() * 1000)
+    72→    72→
+    73→    73→
+    74→    74→# ── Local book state (pure logic, unit-testable without sockets) ──────────
+    75→    75→
+    76→    76→
+    77→    77→class BookState:
+    78→    78→    """One symbol's L2 book maintained from snapshot + delta messages."""
+    79→    79→
+    80→    80→    __slots__ = (
+    81→    81→        "bids",
+    82→    82→        "asks",
+    83→    83→        "synced",
+    84→    84→        "gap",
+    85→    85→        "last_msg_ms",
+    86→    86→        "msgs",
+    87→    87→        "resyncs",
+    88→    88→        "meta",
+    89→    89→        "_last_resync_ms",
+    90→    90→        "_resync_failures",
+    91→    91→    )
+    92→    92→
+    93→    93→    def __init__(self) -> None:
+    94→    94→        self.bids: dict[float, float] = {}  # price -> base qty
+    95→    95→        self.asks: dict[float, float] = {}
+    96→    96→        self.synced = False
+    97→    97→        self.gap = False  # sequence break on a previously synced book
+    98→    98→        self.last_msg_ms = 0
+    99→    99→        self.msgs = 0
+   100→   100→        self.resyncs = 0
+   101→   101→        self.meta: dict[str, Any] = {}
+   102→   102→        self._last_resync_ms = 0
+   103→   103→        self._resync_failures = 0
+   104→   104→
+   105→   105→    # -- mutations ---------------------------------------------------------
+   106→   106→    def apply_snapshot(self, bids: list[tuple[float, float]], asks: list[tuple[float, float]]) -> None:
+   107→   107→        self.bids = {px: q for px, q in bids if px > 0 and q > 0}
+   108→   108→        self.asks = {px: q for px, q in asks if px > 0 and q > 0}
+   109→   109→        self.synced = True
+   110→   110→        self.gap = False
+   111→   111→
+   112→   112→    def apply_delta(self, bids: list[tuple[float, float]], asks: list[tuple[float, float]]) -> None:
+   113→   113→        for px, q in bids:
+   114→   114→            if q > 0:
+   115→   115→                self.bids[px] = q
+   116→   116→            else:
+   117→   117→                self.bids.pop(px, None)
+   118→   118→        for px, q in asks:
+   119→   119→            if q > 0:
+   120→   120→                self.asks[px] = q
+   121→   121→            else:
+   122→   122→                self.asks.pop(px, None)
+   123→   123→
+   124→   124→    def note_resync(self) -> bool:
+   125→   125→        """True when a REST re-snapshot is allowed now (adaptive backoff).
+   126→   126→
+   127→   127→        Backoff doubles per consecutive failed/uneventful attempt (2s → 30s)
+   128→   128→        so a banned/unavailable REST endpoint is not hammered; reset_resync()
+   129→   129→        restores the fast path once the book chains again.
+   130→   130→        """
+   131→   131→        now = _now_ms()
+   132→   132→        interval = min(RESYNC_MIN_INTERVAL_SEC * (2 ** self._resync_failures), 30.0)
+   133→   133→        if now - self._last_resync_ms < interval * 1000:
+   134→   134→            return False
+   135→   135→        self._last_resync_ms = now
+   136→   136→        self._resync_failures += 1
+   137→   137→        self.resyncs += 1
+   138→   138→        return True
+   139→   139→
+   140→   140→    def reset_resync(self) -> None:
+   141→   141→        self._resync_failures = 0
+   142→   142→
+   143→   143→    def touch(self) -> None:
+   144→   144→        self.last_msg_ms = _now_ms()
+   145→   145→        self.msgs += 1
+   146→   146→
+   147→   147→    # -- readout -----------------------------------------------------------
+   148→   148→    def to_book(self) -> dict[str, list[tuple[float, float]]] | None:
+   149→   149→        if not self.synced or not self.bids or not self.asks:
+   150→   150→            return None
+   151→   151→        return {
+   152→   152→            "bids": sorted(self.bids.items(), key=lambda x: -x[0]),
+   153→   153→            "asks": sorted(self.asks.items(), key=lambda x: x[0]),
+   154→   154→        }
+   155→   155→
+   156→   156→    def best(self) -> tuple[float, float, float, float] | None:
+   157→   157→        """(best_bid, bid_qty, best_ask, ask_qty) for stats/logging."""
+   158→   158→        if not self.bids or not self.asks:
+   159→   159→            return None
+   160→   160→        b = max(self.bids.items(), key=lambda x: x[0])
+   161→   161→        a = min(self.asks.items(), key=lambda x: x[0])
+   162→   162→        return b[0], b[1], a[0], a[1]
+   163→   163→
+   164→   164→
+   165→   165→def _levels(raw: Any, qty_mult: float = 1.0) -> list[tuple[float, float]]:
+   166→   166→    out: list[tuple[float, float]] = []
+   167→   167→    for lvl in raw or []:
+   168→   168→        try:
+   169→   169→            px = float(lvl[0])
+   170→   170→            qty = float(lvl[1]) * qty_mult
+   171→   171→        except (TypeError, ValueError, IndexError):
+   172→   172→            continue
+   173→   173→        if px > 0 and qty >= 0:
+   174→   174→            out.append((px, qty))
+   175→   175→    return out
+   176→   176→
+   177→   177→
+   178→   178→# ── Venue workers ─────────────────────────────────────────────────────────
+   179→   179→
+   180→   180→
+   181→   181→class _VenueWorker:
+   182→   182→    """One WS connection per venue serving every subscribed base symbol."""
+   183→   183→
+   184→   184→    def __init__(self, venue: str, bases: set[str], quote: str = "USDT") -> None:
+   185→   185→        self.venue = venue.lower()
+   186→   186→        if self.venue not in WS_VENUES:
+   187→   187→            raise ValueError(f"no WebSocket connector for venue {venue!r}")
+   188→   188→        self.quote = quote.upper()
+   189→   189→        self.bases: set[str] = {b.upper() for b in bases}
+   190→   190→        self._pending: list[str] = []
+   191→   191→        self._lock = threading.Lock()
+   192→   192→        self.states: dict[str, BookState] = {b: BookState() for b in self.bases}
+   193→   193→        self.stop = threading.Event()
+   194→   194→        self.status = "starting"
+   195→   195→        self.connects = 0
+   196→   196→        self.last_error = ""
+   197→   197→        # symbols that repeatedly kill the connection (invalid instrument on
+   198→   198→        # this venue) are culled → REST fallback, healthy symbols keep the WS
+   199→   199→        self._disabled: set[str] = set()
+   200→   200→        self._base_failures: dict[str, int] = {}
+   201→   201→        self._conn_started = 0.0
+   202→   202→        self._msgs_at_start: dict[str, int] = {}
+   203→   203→        self._thread = threading.Thread(target=self._run, daemon=True,
+   204→   204→                                        name=f"ws-{self.venue}")
+   205→   205→
+   206→   206→    # -- public ------------------------------------------------------------
+   207→   207→    def start(self) -> None:
+   208→   208→        self._thread.start()
+   209→   209→
+   210→   210→    def add_bases(self, bases: set[str]) -> None:
+   211→   211→        for b in (x.upper() for x in bases):
+   212→   212→            with self._lock:
+   213→   213→                if b in self.bases:
+   214→   214→                    continue
+   215→   215→                self.bases.add(b)
+   216→   216→                self.states[b] = BookState()
+   217→   217→                self._pending.append(b)
+   218→   218→                self._disabled.discard(b)  # give re-added symbols a fresh chance
+   219→   219→                self._base_failures.pop(b, None)
+   220→   220→
+   221→   221→    def join(self, timeout: float) -> None:
+   222→   222→        self._thread.join(timeout)
+   223→   223→
+   224→   224→    # -- subscription plumbing --------------------------------------------
+   225→   225→    def _active_bases(self) -> list[str]:
+   226→   226→        with self._lock:
+   227→   227→            return sorted(self.bases - self._disabled)
+   228→   228→
+   229→   229→    def _symbol(self, base: str) -> str:
+   230→   230→        return f"{base}{self.quote}"
+   231→   231→
+   232→   232→    def _sub_messages(self, bases: list[str]) -> list[str]:
+   233→   233→        v = self.venue
+   234→   234→        if v == "bybit":
+   235→   235→            return [json.dumps({"op": "subscribe",
+   236→   236→                                "args": [f"orderbook.50.{self._symbol(b)}" for b in bases]})] if bases else []
+   237→   237→        if v in ("binance", "aster"):
+   238→   238→            return []  # streams are baked into the connect URL
+   239→   239→        if v == "okx":
+   240→   240→            return [json.dumps({"op": "subscribe", "args": [
+   241→   241→                {"channel": "books", "instId": f"{b}-{self.quote}-SWAP"} for b in bases]})] if bases else []
+   242→   242→        if v == "bitget":
+   243→   243→            return [json.dumps({"op": "subscribe", "args": [
+   244→   244→                {"instType": f"{self.quote}-FUTURES", "channel": "books",
+   245→   245→                 "instId": self._symbol(b)} for b in bases]})] if bases else []
+   246→   246→        if v == "hyperliquid":
+   247→   247→            return [json.dumps({"method": "subscribe",
+   248→   248→                                "subscription": {"type": "l2Book", "coin": b}}) for b in bases]
+   249→   249→        return []
+   250→   250→
+   251→   251→    def _keepalive_msg(self) -> str:
+   252→   252→        v = self.venue
+   253→   253→        if v == "bybit":
+   254→   254→            return json.dumps({"op": "ping"})
+   255→   255→        if v == "hyperliquid":
+   256→   256→            return json.dumps({"method": "ping"})
+   257→   257→        if v in ("okx", "bitget"):
+   258→   258→            return "ping"  # server replies text "pong" — ignored by the parser
+   259→   259→        return ""
+   260→   260→
+   261→   261→    def _connect_url(self) -> str:
+   262→   262→        v = self.venue
+   263→   263→        if v in ("binance", "aster"):
+   264→   264→            streams = "/".join(
+   265→   265→                f"{urlquote(self._symbol(b).lower())}@depth@100ms"
+   266→   266→                for b in self._active_bases()
+   267→   267→            )
+   268→   268→            if not streams:
+   269→   269→                raise RuntimeError(f"{v}: no active symbols to stream")
+   270→   270→            return f"{_WS_URLS[v]}?streams={streams}"
+   271→   271→        return _WS_URLS[v]
+   272→   272→
+   273→   273→    # -- REST snapshots for delta venues -----------------------------------
+   274→   274→    def _rest_snapshot(self, base: str) -> tuple[list, list, dict[str, Any]] | None:
+   275→   275→        """Raw snapshot + ids for local book seeding (binance/aster only).
+   276→   276→
+   277→   277→        bybit/okx/bitget re-snapshot on reconnect, so they never call this.
+   278→   278→        """
+   279→   279→        v = self.venue
+   280→   280→        if v in ("binance", "aster"):
+   281→   281→            host = ("fapi.binance.com" if v == "binance" else "fapi.asterdex.com")
+   282→   282→            d = http_get_json(
+   283→   283→                f"https://{host}/fapi/v1/depth?symbol={self._symbol(base)}&limit=50",
+   284→   284→                timeout=10, retries=2,
+   285→   285→            )
+   286→   286→            return _levels(d.get("bids")), _levels(d.get("asks")), {"lastUpdateId": d.get("lastUpdateId", 0)}
+   287→   287→        return None
+   288→   288→
+   289→   289→    # -- message parsing (per venue) ---------------------------------------
+   290→   290→    def handle_message(self, payload: str | bytes) -> None:
+   291→   291→        try:
+   292→   292→            msg = json.loads(payload)
+   293→   293→        except (ValueError, TypeError):
+   294→   294→            return
+   295→   295→        if not isinstance(msg, dict):
+   296→   296→            return
+   297→   297→        v = self.venue
+   298→   298→        if v == "bybit":
+   299→   299→            self._on_bybit(msg)
+   300→   300→        elif v in ("binance", "aster"):
+   301→   301→            self._on_binance(msg.get("data") if isinstance(msg.get("data"), dict) else msg)
+   302→   302→        elif v == "okx":
+   303→   303→            self._on_okx(msg)
+   304→   304→        elif v == "bitget":
+   305→   305→            self._on_bitget(msg)
+   306→   306→        elif v == "hyperliquid":
+   307→   307→            self._on_hyperliquid(msg)
+   308→   308→
+   309→   309→    def _base_from_symbol(self, sym: str) -> str:
+   310→   310→        sym = str(sym).upper()
+   311→   311→        q = self.quote
+   312→   312→        return sym[: -len(q)] if sym.endswith(q) and len(sym) > len(q) else sym
+   313→   313→
+   314→   314→    def _on_bybit(self, msg: dict) -> None:
+   315→   315→        if not str(msg.get("topic", "")).startswith("orderbook."):
+   316→   316→            return  # subscribe/pong acks
+   317→   317→        data = msg.get("data") or {}
+   318→   318→        base = self._base_from_symbol(data.get("s", ""))
+   319→   319→        st = self.states.get(base)
+   320→   320→        if st is None:
+   321→   321→            return
+   322→   322→        st.touch()
+   323→   323→        bids, asks = _levels(data.get("b")), _levels(data.get("a"))
+   324→   324→        kind = msg.get("type")
+   325→   325→        if kind == "snapshot":
+   326→   326→            st.apply_snapshot(bids, asks)
+   327→   327→            st.meta["u"] = int(data.get("u", 0) or 0)
+   328→   328→            return
+   329→   329→        if kind != "delta":
+   330→   330→            return
+   331→   331→        u = int(data.get("u", 0) or 0)
+   332→   332→        prev = int(st.meta.get("u", 0) or 0)
+   333→   333→        if not prev:
+   334→   334→            return  # delta before the snapshot → ignore, wait for it
+   335→   335→        if u != prev + 1:
+   336→   336→            st.synced = False
+   337→   337→            st.gap = True  # sequence break → reconnect will re-snapshot
+   338→   338→            return
+   339→   339→        st.apply_delta(bids, asks)
+   340→   340→        st.meta["u"] = u
+   341→   341→
+   342→   342→    def _on_binance(self, data: dict) -> None:
+   343→   343→        if not isinstance(data, dict) or data.get("e") != "depthUpdate":
+   344→   344→            return
+   345→   345→        base = self._base_from_symbol(data.get("s", ""))
+   346→   346→        st = self.states.get(base)
+   347→   347→        if st is None:
+   348→   348→            return
+   349→   349→        st.touch()
+   350→   350→        bids, asks = _levels(data.get("b")), _levels(data.get("a"))
+   351→   351→        ev_u = int(data.get("u", 0) or 0)
+   352→   352→        ev_U = int(data.get("U", 0) or 0)
+   353→   353→        ev_pu = int(data.get("pu", 0) or 0)
+   354→   354→        if not st.synced:
+   355→   355→            if not st.note_resync():
+   356→   356→                return  # adaptive backoff; wait for the next event
+   357→   357→            try:
+   358→   358→                snap = self._rest_snapshot(base)
+   359→   359→            except Exception as e:  # noqa: BLE001 — REST hiccup ≠ socket error
+   360→   360→                self.last_error = f"snapshot {base}: {e}"
+   361→   361→                return
+   362→   362→            if not snap:
+   363→   363→                return
+   364→   364→            sb, sa, meta = snap
+   365→   365→            st.apply_snapshot(sb, sa)
+   366→   366→            st.meta["seed_id"] = int(meta.get("lastUpdateId", 0) or 0)
+   367→   367→            st.meta["prev_u"] = 0
+   368→   368→            st.meta["seeded_ms"] = _now_ms()
+   369→   369→            st.synced = True  # seeded; next events must chain from seed_id
+   370→   370→        seed_id = int(st.meta.get("seed_id", 0) or 0)
+   371→   371→        prev_u = int(st.meta.get("prev_u", 0) or 0)
+   372→   372→        if not prev_u:
+   373→   373→            if seed_id and ev_U <= seed_id + 1 <= ev_u:
+   374→   374→                # first event straddling the snapshot id → start the chain
+   375→   375→                st.apply_delta(bids, asks)
+   376→   376→                st.meta["prev_u"] = ev_u
+   377→   377→                st.reset_resync()
+   378→   378→            elif ev_u and ev_u <= seed_id:
+   379→   379→                pass  # buffered event predating the snapshot → drain silently
+   380→   380→            elif STRICT_CHAIN.get(self.venue, False):
+   381→   381→                # strictly newer than the snapshot but not chaining → changes
+   382→   382→                # were lost between snapshot and now → hide + reseed
+   383→   383→                st.synced = False
+   384→   384→            else:
+   385→   385→                # relaxed (aster): REST id space lags the WS feed, so the first
+   386→   386→                # live event becomes the new chain head WITHOUT applying its
+   387→   387→                # delta; the snapshot book stays valid modulo a tiny gap that
+   388→   388→                # a periodic reseed heals.
+   389→   389→                st.meta["prev_u"] = ev_u
+   390→   390→                st.reset_resync()
+   391→   391→            return
+   392→   392→        if ev_pu == prev_u:
+   393→   393→            st.apply_delta(bids, asks)
+   394→   394→            st.meta["prev_u"] = ev_u
+   395→   395→            st.reset_resync()
+   396→   396→        elif (not STRICT_CHAIN.get(self.venue, False)
+   397→   397→              and _now_ms() - int(st.meta.get("seeded_ms", 0) or 0) >= RELAXED_RESEED_SEC * 1000):
+   398→   398→            # relaxed venues: periodic full reseed heals accumulated drift
+   399→   399→            st.synced = False
+   400→   400→        else:
+   401→   401→            # chain broken → the local book is no longer trustworthy:
+   402→   402→            # hide it (get_book → REST fallback) and reseed on the next event
+   403→   403→            st.meta["prev_u"] = 0
+   404→   404→            st.synced = False
+   405→   405→
+   406→   406→    def _on_okx(self, msg: dict) -> None:
+   407→   407→        arg = msg.get("arg") or {}
+   408→   408→        if str(arg.get("channel", "")) != "books":
+   409→   409→            return
+   410→   410→        inst = str(arg.get("instId", ""))
+   411→   411→        base = inst.split("-")[0].upper()
+   412→   412→        st = self.states.get(base)
+   413→   413→        if st is None:
+   414→   414→            return
+   415→   415→        rows = msg.get("data") or []
+   416→   416→        if not rows:
+   417→   417→            return
+   418→   418→        row = rows[0]
+   419→   419→        ctval = float(_okx_ctval_map().get(inst, 0) or 0)
+   420→   420→        if ctval <= 0:
+   421→   421→            return  # cannot scale contracts → leave the book to REST
+   422→   422→        st.touch()
+   423→   423→        bids = _levels(row.get("bids"), ctval)
+   424→   424→        asks = _levels(row.get("asks"), ctval)
+   425→   425→        seq = int(row.get("seqId", 0) or 0)
+   426→   426→        action = msg.get("action")
+   427→   427→        if action == "snapshot":
+   428→   428→            st.apply_snapshot(bids, asks)
+   429→   429→            st.meta["seq"] = seq
+   430→   430→            return
+   431→   431→        if action != "update":
+   432→   432→            return
+   433→   433→        prev = int(st.meta.get("seq", 0) or 0)
+   434→   434→        if not prev:
+   435→   435→            return  # update before the snapshot → ignore
+   436→   436→        prev_seq = int(row.get("prevSeqId", 0) or 0)
+   437→   437→        # OKX seqId is a global per-instrument counter (step > 1 per push):
+   438→   438→        # continuity = prevSeqId == stored seq, NOT seq == prev + 1.
+   439→   439→        ok = (prev_seq == prev) if prev_seq else (seq == prev + 1)
+   440→   440→        if not ok:
+   441→   441→            st.synced = False
+   442→   442→            st.gap = True  # gap → reconnect re-snapshots
+   443→   443→            return
+   444→   444→        st.apply_delta(bids, asks)
+   445→   445→        st.meta["seq"] = seq
+   446→   446→
+   447→   447→    def _on_bitget(self, msg: dict) -> None:
+   448→   448→        arg = msg.get("arg") or {}
+   449→   449→        if str(arg.get("channel", "")) != "books":
+   450→   450→            return
+   451→   451→        base = self._base_from_symbol(str(arg.get("instId", "")))
+   452→   452→        st = self.states.get(base)
+   453→   453→        if st is None:
+   454→   454→            return
+   455→   455→        rows = msg.get("data") or []
+   456→   456→        if not rows:
+   457→   457→            return
+   458→   458→        row = rows[0]
+   459→   459→        st.touch()
+   460→   460→        bids, asks = _levels(row.get("bids")), _levels(row.get("asks"))
+   461→   461→        action = msg.get("action")
+   462→   462→        if action == "snapshot":
+   463→   463→            st.apply_snapshot(bids, asks)
+   464→   464→            st.meta["seq"] = int(row.get("seqId", 0) or 0)
+   465→   465→            return
+   466→   466→        if action != "update":
+   467→   467→            return
+   468→   468→        seq = int(row.get("seqId", 0) or 0)
+   469→   469→        prev = int(row.get("prevSeqId", 0) or 0)
+   470→   470→        known = int(st.meta.get("seq", 0) or 0)
+   471→   471→        if not known:
+   472→   472→            return  # update before the snapshot → ignore
+   473→   473→        # continuity: prevSeqId must match the stored seq, seq = prev + 1
+   474→   474→        ok = (prev == known and seq == prev + 1) if prev else (seq == known + 1)
+   475→   475→        if not ok:
+   476→   476→            st.synced = False
+   477→   477→            st.gap = True
+   478→   478→            return
+   479→   479→        st.apply_delta(bids, asks)
+   480→   480→        if seq:
+   481→   481→            st.meta["seq"] = seq
+   482→   482→
+   483→   483→    def _on_hyperliquid(self, msg: dict) -> None:
+   484→   484→        if str(msg.get("channel", "")) != "l2Book":
+   485→   485→            return
+   486→   486→        data = msg.get("data") or {}
+   487→   487→        base = str(data.get("coin", "")).upper()
+   488→   488→        st = self.states.get(base)
+   489→   489→        if st is None:
+   490→   490→            return
+   491→   491→        st.touch()
+   492→   492→        levels = data.get("levels") or [[], []]
+   493→   493→
+   494→   494→        def conv(rows: Any) -> list[tuple[float, float]]:
+   495→   495→            out: list[tuple[float, float]] = []
+   496→   496→            for r in rows or []:
+   497→   497→                try:
+   498→   498→                    out.append((float(r["px"]), float(r["sz"])))
+   499→   499→                except (TypeError, KeyError, ValueError):
+   500→   500→                    continue
+   501→   501→            return out
+   502→   502→
+   503→   503→        st.apply_snapshot(conv(levels[0]), conv(levels[1]))
+   504→   504→
+   505→   505→    # -- main loop ----------------------------------------------------------
+   506→   506→    def _needs_resync(self) -> bool:
+   507→   507→        """True when a previously synced book hit a sequence gap.
+   508→   508→
+   509→   509→        "Not synced yet" (waiting for the first snapshot) does NOT trigger a
+   510→   510→        reconnect — only a break in an established sequence does.
+   511→   511→        """
+   512→   512→        return any(st.gap for st in self.states.values())
+   513→   513→
+   514→   514→    def _on_disconnect(self) -> None:
+   515→   515→        """Detect symbols that keep killing the connection.
+   516→   516→
+   517→   517→        An instrument that does not exist on a venue (the exchange closes the
+   518→   518→        socket on a bad subscription) shows up as: short-lived connections
+   519→   519→        where this symbol received zero messages. After 3 such connections the
+   520→   520→        symbol is culled to the REST fallback so healthy symbols on the same
+   521→   521→        connection stop being collateral damage.
+   522→   522→        """
+   523→   523→        lifetime = time.monotonic() - self._conn_started
+   524→   524→        for b in self._active_bases():
+   525→   525→            st = self.states.get(b)
+   526→   526→            if st is None:
+   527→   527→                continue
+   528→   528→            if st.msgs > self._msgs_at_start.get(b, 0) or lifetime >= 5.0:
+   529→   529→                self._base_failures[b] = 0
+   530→   530→                continue
+   531→   531→            fails = self._base_failures.get(b, 0) + 1
+   532→   532→            self._base_failures[b] = fails
+   533→   533→            if fails >= 3:
+   534→   534→                self._disabled.add(b)
+   535→   535→                print(f"[ws] {self.venue}: {b} culled to REST fallback "
+   536→   536→                      f"(no data on {fails} short-lived connections)",
+   537→   537→                      file=sys.stderr)
+   538→   538→
+   539→   539→    def _run(self) -> None:
+   540→   540→        from websockets.sync.client import connect as ws_connect
+   541→   541→        from websockets.exceptions import ConnectionClosed
+   542→   542→
+   543→   543→        ka = _KEEPALIVE_SEC.get(self.venue, 0.0)
+   544→   544→        backoff = 1.0
+   545→   545→        while not self.stop.is_set():
+   546→   546→            ws = None
+   547→   547→            try:
+   548→   548→                self.status = "connecting"
+   549→   549→                ws = ws_connect(self._connect_url(), open_timeout=10,
+   550→   550→                                ping_interval=20, ping_timeout=15, close_timeout=3,
+   551→   551→                                max_size=2 ** 22)
+   552→   552→                self.connects += 1
+   553→   553→                backoff = 1.0
+   554→   554→                for st in self.states.values():
+   555→   555→                    st.synced = False
+   556→   556→                    st.meta = {}
+   557→   557→                    st.gap = False
+   558→   558→                self._conn_started = time.monotonic()
+   559→   559→                self._msgs_at_start = {b: st.msgs for b, st in self.states.items()}
+   560→   560→                self._last_ka = self._conn_started
+   561→   561→                for text in self._sub_messages(self._active_bases()):
+   562→   562→                    ws.send(text)
+   563→   563→                self.status = "live"
+   564→   564→                while not self.stop.is_set():
+   565→   565→                    try:
+   566→   566→                        raw = ws.recv(timeout=0.5)
+   567→   567→                    except TimeoutError:
+   568→   568→                        raw = None
+   569→   569→                    if raw is not None:
+   570→   570→                        self.handle_message(raw)
+   571→   571→                    now = time.monotonic()
+   572→   572→                    if ka and now - self._last_ka > ka:
+   573→   573→                        kmsg = self._keepalive_msg()
+   574→   574→                        if kmsg:
+   575→   575→                            ws.send(kmsg)
+   576→   576→                        self._last_ka = now
+   577→   577→                    with self._lock:
+   578→   578→                        pending = list(self._pending)
+   579→   579→                        self._pending.clear()
+   580→   580→                    if pending:
+   581→   581→                        for text in self._sub_messages(pending):
+   582→   582→                            ws.send(text)
+   583→   583→                    if self._needs_resync() and self.venue in ("bybit", "okx", "bitget"):
+   584→   584→                        break  # reconnect → server sends a fresh snapshot
+   585→   585→            except Exception as e:  # noqa: BLE001 — any socket error → reconnect
+   586→   586→                self.last_error = str(e)
+   587→   587→            finally:
+   588→   588→                self._on_disconnect()
+   589→   589→                if ws is not None:
+   590→   590→                    try:
+   591→   591→                        ws.close()
+   592→   592→                    except Exception:
+   593→   593→                        pass
+   594→   594→            if self.stop.is_set():
+   595→   595→                break
+   596→   596→            self.status = "backoff"
+   597→   597→            time.sleep(min(backoff, 30.0))
+   598→   598→            backoff *= 1.7
+   599→   599→
+   600→   600→    # -- readout ------------------------------------------------------------
+   601→   601→    def get_book(self, base: str, now_ms: int, max_stale_ms: int) -> dict | None:
+   602→   602→        b = str(base).upper()
+   603→   603→        if b in self._disabled:
+   604→   604→            return None
+   605→   605→        st = self.states.get(b)
+   606→   606→        if st is None or not st.synced:
+   607→   607→            return None
+   608→   608→        if not st.last_msg_ms or now_ms - st.last_msg_ms > max_stale_ms:
+   609→   609→            return None
+   610→   610→        return st.to_book()
+   611→   611→
+   612→   612→    def stats(self) -> dict[str, Any]:
+   613→   613→        now = _now_ms()
+   614→   614→        bases = {}
+   615→   615→        for b, st in self.states.items():
+   616→   616→            best = st.best()
+   617→   617→            bases[b] = {
+   618→   618→                "synced": st.synced,
+   619→   619→                "age_ms": now - st.last_msg_ms if st.last_msg_ms else None,
+   620→   620→                "msgs": st.msgs,
+   621→   621→                "resyncs": st.resyncs,
+   622→   622→                "disabled": b in self._disabled,
+   623→   623→                "best_bid": best[0] if best else None,
+   624→   624→                "best_ask": best[2] if best else None,
+   625→   625→            }
+   626→   626→        return {
+   627→   627→            "status": self.status,
+   628→   628→            "connects": self.connects,
+   629→   629→            "last_error": self.last_error,
+   630→   630→            "disabled": sorted(self._disabled),
+   631→   631→            "bases": bases,
+   632→   632→        }
+   633→   633→
+   634→   634→
+   635→   635→# ── Process-wide manager ──────────────────────────────────────────────────
+   636→   636→
+   637→   637→_STREAM: "WsQuoteStream | None" = None
+   638→   638→_STREAM_LOCK = threading.Lock()
+   639→   639→
+   640→   640→
+   641→   641→class WsQuoteStream:
+   642→   642→    """Registry of venue workers; safe to share across threads."""
+   643→   643→
+   644→   644→    def __init__(self, max_stale_sec: float = 10.0) -> None:
+   645→   645→        self.max_stale_sec = float(max_stale_sec)
+   646→   646→        self.workers: dict[str, _VenueWorker] = {}
+   647→   647→        self.unsupported: set[str] = set()
+   648→   648→        self._lock = threading.Lock()
+   649→   649→
+   650→   650→    def ensure_started(self, pairs: set[tuple[str, str]], quote: str = "USDT") -> None:
+   651→   651→        """pairs: {(venue, base)} — idempotent; adds symbols to live workers."""
+   652→   652→        by_venue: dict[str, set[str]] = {}
+   653→   653→        for venue, base in pairs:
+   654→   654→            v = str(venue).lower()
+   655→   655→            if v not in WS_VENUES:
+   656→   656→                self.unsupported.add(v)
+   657→   657→                continue
+   658→   658→            by_venue.setdefault(v, set()).add(str(base).upper())
+   659→   659→        with self._lock:
+   660→   660→            for v, bases in by_venue.items():
+   661→   661→                w = self.workers.get(v)
+   662→   662→                if w is None or not w._thread.is_alive():
+   663→   663→                    self.workers[v] = _VenueWorker(v, bases, quote)
+   664→   664→                    self.workers[v].start()
+   665→   665→                else:
+   666→   666→                    w.add_bases(bases - w.bases)
+   667→   667→
+   668→   668→    def get_book(self, venue: str, base: str) -> tuple[dict, float] | None:
+   669→   669→        """(book, age_sec) when a fresh live book exists; None → REST fallback."""
+   670→   670→        w = self.workers.get(str(venue).lower())
+   671→   671→        if w is None:
+   672→   672→            return None
+   673→   673→        book = w.get_book(base, _now_ms(), int(self.max_stale_sec * 1000))
+   674→   674→        if book is None:
+   675→   675→            return None
+   676→   676→        age = (_now_ms() - w.states[str(base).upper()].last_msg_ms) / 1000.0
+   677→   677→        return book, age
+   678→   678→
+   679→   679→    def stats(self) -> dict[str, Any]:
+   680→   680→        with self._lock:
+   681→   681→            out = {
+   682→   682→                "max_stale_sec": self.max_stale_sec,
+   683→   683→                "workers": {v: w.stats() for v, w in self.workers.items()},
+   684→   684→            }
+   685→   685→            if self.unsupported:
+   686→   686→                out["rest_only_venues"] = sorted(self.unsupported)
+   687→   687→            return out
+   688→   688→
+   689→   689→    def stop_all(self) -> None:
+   690→   690→        with self._lock:
+   691→   691→            for w in self.workers.values():
+   692→   692→                w.stop.set()
+   693→   693→            for w in self.workers.values():
+   694→   694→                w.join(2.0)
+   695→   695→            self.workers.clear()
+   696→   696→
+   697→   697→
+   698→   698→def stream() -> WsQuoteStream | None:
+   699→   699→    """Active stream manager or None when the WS layer is disabled."""
+   700→   700→    return _STREAM
+   701→   701→
+   702→   702→
+   703→   703→def start_stream(max_stale_sec: float = 10.0) -> WsQuoteStream:
+   704→   704→    global _STREAM
+   705→   705→    with _STREAM_LOCK:
+   706→   706→        if _STREAM is None:
+   707→   707→            _STREAM = WsQuoteStream(max_stale_sec)
+   708→   708→        else:
+   709→   709→            _STREAM.max_stale_sec = float(max_stale_sec)
+   710→   710→        return _STREAM
+   711→   711→
+   712→   712→
+   713→   713→def stop_all() -> None:
+   714→   714→    global _STREAM
+   715→   715→    with _STREAM_LOCK:
+   716→   716→        if _STREAM is not None:
+   717→   717→            _STREAM.stop_all()
+   718→   718→            _STREAM = None
+   719→   719→
+   720→   720→
+   721→   721→# ── Config-driven startup (runner / watcher) ──────────────────────────────
+   722→   722→
+   723→   723→
+   724→   724→def _bases_from_cfg(cfg: dict[str, Any]) -> list[str]:
+   725→   725→    sc = cfg.get("spreadConvergence") or {}
+   726→   726→    quote = str(sc.get("quote") or cfg.get("cash", "USDT")).upper()
+   727→   727→
+   728→   728→    def split(sym: str) -> str:
+   729→   729→        s = str(sym).strip().upper()
+   730→   730→        return s[: -len(quote)] if s.endswith(quote) and len(s) > len(quote) else s
+   731→   731→
+   732→   732→    raw = sc.get("symbols")
+   733→   733→    out: list[str] = []
+   734→   734→    if isinstance(raw, list) and raw:
+   735→   735→        for s in raw:
+   736→   736→            b = split(s)
+   737→   737→            if b and b not in out:
+   738→   738→                out.append(b)
+   739→   739→        return out
+   740→   740→    b = split(sc.get("symbol", ""))
+   741→   741→    return [b] if b else []
+   742→   742→
+   743→   743→
+   744→   744→def ensure_started_for_cfg(
+   745→   745→    cfg: dict[str, Any], positions_path: Path | None = None
+   746→   746→) -> WsQuoteStream | None:
+   747→   747→    """Start / refresh the WS stream from the spread-convergence config.
+   748→   748→
+   749→   749→    Subscribes the watchlist bases plus every base/venue of open positions
+   750→   750→    (a position can outlive its watchlist entry). Returns None when the
+   751→   751→    feature is disabled (quoteStream=false) — then the strategy works in
+   752→   752→    the legacy REST-only mode.
+   753→   753→    """
+   754→   754→    sc = cfg.get("spreadConvergence") or {}
+   755→   755→    if not bool(sc.get("quoteStream", True)):
+   756→   756→        stop_all()
+   757→   757→        return None
+   758→   758→    quote = str(sc.get("quote") or cfg.get("cash", "USDT")).upper()
+   759→   759→    venues = [str(v).lower() for v in sc.get("venues", [])]
+   760→   760→    bases = _bases_from_cfg(cfg)
+   761→   761→    pairs: set[tuple[str, str]] = {(v, b) for v in venues for b in bases}
+   762→   762→    if positions_path is not None:
+   763→   763→        try:
+   764→   764→            from execution.pure_futures_executor import load_pure_futures_positions
+   765→   765→
+   766→   766→            for p in load_pure_futures_positions(positions_path):
+   767→   767→                if p.get("status") != "open":
+   768→   768→                    continue
+   769→   769→                base = str(p.get("base", "")).upper()
+   770→   770→                if not base:
+   771→   771→                    continue
+   772→   772→                for key in ("long_venue", "short_venue"):
+   773→   773→                    v = str(p.get(key, "")).lower()
+   774→   774→                    if v:
+   775→   775→                        pairs.add((v, base))
+   776→   776→        except Exception as e:  # ledger unreadable → watchlist only
+   777→   777→            print(f"[ws] positions scan skipped: {e}", file=sys.stderr)
+   778→   778→    if not pairs:
+   779→   779→        return None
+   780→   780→    st = start_stream(float(sc.get("wsMaxStaleSec", 10.0) or 10.0))
+   781→   781→    st.ensure_started(pairs, quote)
+   782→   782→    return st
+   783→   783→

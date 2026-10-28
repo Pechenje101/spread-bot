@@ -12,7 +12,7 @@
 
 import { db } from "@/lib/db";
 import type { BotSettings } from "@prisma/client";
-import { fetchBooks, VENUES, type VenueId, type Book } from "./venues";
+import { fetchBooks, VENUES, type VenueId, type Book, type Level } from "./venues";
 import {
   computeEntrySignal,
   computeExitSignal,
@@ -200,6 +200,69 @@ export async function computeAccount(
   };
 }
 
+// ── Books: WS fast path + REST fallback ──────────────────────────────────
+
+/** quotes-ws mini-service (HTTP face); books not older than 5 s are served. */
+const QUOTES_WS_HTTP = process.env.QUOTES_WS_HTTP ?? "http://127.0.0.1:3031";
+let quotesWsDownUntil = 0;
+
+interface LiveBooksResponse {
+  ok: boolean;
+  books: Record<string, { bids: Level[]; asks: Level[]; tsMs: number } | null>;
+}
+
+async function fetchLiveBooks(
+  venues: [VenueId, VenueId],
+  base: string
+): Promise<{ a?: Book; b?: Book }> {
+  if (Date.now() < quotesWsDownUntil) return {};
+  try {
+    const res = await fetch(
+      `${QUOTES_WS_HTTP}/books?venues=${venues[0]},${venues[1]}&bases=${base}&ensure=1`,
+      { signal: AbortSignal.timeout(800), cache: "no-store" }
+    );
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const j = (await res.json()) as LiveBooksResponse;
+    const out: { a?: Book; b?: Book } = {};
+    const av = j.books?.[`${venues[0]}|${base.toUpperCase()}`];
+    const bv = j.books?.[`${venues[1]}|${base.toUpperCase()}`];
+    if (av) out.a = { bids: av.bids, asks: av.asks };
+    if (bv) out.b = { bids: bv.bids, asks: bv.asks };
+    return out;
+  } catch {
+    quotesWsDownUntil = Date.now() + 5_000; // don't hammer a dead service
+    return {};
+  }
+}
+
+export interface BooksResult {
+  a?: Book;
+  b?: Book;
+  errors: { a?: string; b?: string };
+  srcA: "ws" | "rest";
+  srcB: "ws" | "rest";
+}
+
+/** WS books from the mini-service when fresh, REST snapshot otherwise. */
+export async function fetchBooksAuto(
+  venues: [VenueId, VenueId],
+  base: string
+): Promise<BooksResult> {
+  const live = await fetchLiveBooks(venues, base);
+  if (live.a && live.b) return { a: live.a, b: live.b, errors: {}, srcA: "ws", srcB: "ws" };
+  const rest = await fetchBooks(venues, base);
+  return {
+    a: live.a ?? rest.a,
+    b: live.b ?? rest.b,
+    errors: {
+      a: live.a ? undefined : rest.errors.a,
+      b: live.b ? undefined : rest.errors.b,
+    },
+    srcA: live.a ? "ws" : "rest",
+    srcB: live.b ? "ws" : "rest",
+  };
+}
+
 // ── Fees / PnL helpers ─────────────────────────────────────────────────────
 
 function feeOf(s: BotSettings, venue: "a" | "b"): number {
@@ -261,7 +324,7 @@ export async function openPosition(
     if (existing) return { ok: false, reason: `Позиция по ${base} уже открыта` };
 
     const venues: [VenueId, VenueId] = [s.venueA as VenueId, s.venueB as VenueId];
-    const { a, b, errors } = await fetchBooks(venues, base);
+    const { a, b, errors } = await fetchBooksAuto(venues, base);
     if (!a || !b)
       return {
         ok: false,
@@ -319,7 +382,7 @@ export async function closePosition(
     if (!pos || pos.status !== "open") return { ok: false, reason: "Позиция не найдена или уже закрыта" };
 
     const venues: [VenueId, VenueId] = [s.venueA as VenueId, s.venueB as VenueId];
-    const { a, b, errors } = await fetchBooks(venues, pos.symbol);
+    const { a, b, errors } = await fetchBooksAuto(venues, pos.symbol);
     if (!a || !b)
       return {
         ok: false,
@@ -382,6 +445,7 @@ export interface SymbolSnapshot {
   venueB: string;
   bookA?: { bid: number; ask: number };
   bookB?: { bid: number; ask: number };
+  quoteSource?: "ws" | "rest"; // обе ноги из WS-стаканов (quotes-ws) или REST
   sig?: Pick<
     EntrySignal,
     | "longVenue"
@@ -465,7 +529,7 @@ export async function tick(activeSymbol?: string): Promise<TickResult> {
       venueB: s.venueB,
       entry: false,
     };
-    const { a, b, errors } = await fetchBooks(venues, base);
+    const { a, b, errors, srcA, srcB } = await fetchBooksAuto(venues, base);
     if (!a || !b) {
       snap.reason = [
         errors.a ? `${s.venueA}: ${errors.a}` : "",
@@ -477,6 +541,7 @@ export async function tick(activeSymbol?: string): Promise<TickResult> {
       continue;
     }
     snap.ok = true;
+    snap.quoteSource = srcA === "ws" && srcB === "ws" ? "ws" : "rest";
     snap.bookA = { bid: a.bids[0][0], ask: a.asks[0][0] };
     snap.bookB = { bid: b.bids[0][0], ask: b.asks[0][0] };
 

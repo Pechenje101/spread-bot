@@ -41,6 +41,7 @@ export interface SymbolSnapshot {
   venueB: string;
   bookA?: BookTop;
   bookB?: BookTop;
+  quoteSource?: "ws" | "rest"; // обе ноги из WS-стаканов (quotes-ws) или REST
   sig?: SignalView;
   entry: boolean;
   position?: PositionView;

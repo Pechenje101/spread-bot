@@ -29,7 +29,7 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
-import { AlertTriangle, ArrowDownRight, ArrowUpRight, Loader2, Pause, Play } from "lucide-react";
+import { AlertTriangle, ArrowDownRight, ArrowUpRight, Loader2, Pause, Play, Zap } from "lucide-react";
 import type { SymbolSnapshot, TerminalSettings } from "@/lib/terminal-types";
 import { VENUES, type VenueId } from "@/lib/venues";
 import { fmtPct, fmtPx, fmtQty, fmtTime, fmtUsd } from "@/lib/format";
@@ -63,10 +63,24 @@ interface MonitorProps {
   onTogglePause: () => void;
   pollMs: number;
   onPollMsChange: (ms: number) => void;
+  /** живой возраст котировок активной пары (WS), мс; null — WS недоступен */
+  wsFeedAgeMs: number | null;
 }
 
 function venueName(id: string): string {
   return VENUES[id as VenueId]?.name ?? id;
+}
+
+/** Источник котировок: живые WS-стаканы или REST-поллинг. */
+function QuoteSourceBadge({ snap, wsLive }: { snap: SymbolSnapshot | undefined; wsLive: boolean }) {
+  if (!snap?.ok) return null;
+  if (wsLive)
+    return (
+      <Badge className="bg-emerald-500/15 text-emerald-300 border border-emerald-500/40 gap-1">
+        <Zap className="h-3 w-3" /> WS
+      </Badge>
+    );
+  return <Badge variant="outline" className="text-muted-foreground">REST</Badge>;
 }
 
 function StatusPill({ snap }: { snap: SymbolSnapshot | undefined }) {
@@ -114,6 +128,7 @@ export function Monitor({
   onTogglePause,
   pollMs,
   onPollMsChange,
+  wsFeedAgeMs,
 }: MonitorProps) {
   const sig = snapshot?.sig;
   const pos = snapshot?.position;
@@ -197,7 +212,12 @@ export function Monitor({
             </CardTitle>
             <p className="text-xs text-muted-foreground mt-1">
               {venueName(snapshot?.venueA ?? "")} ↔ {venueName(snapshot?.venueB ?? "")}
-              {lastTickMs ? (
+              {wsFeedAgeMs !== null ? (
+                <span className="ml-2 inline-flex items-center gap-1 text-emerald-300">
+                  <Zap className="h-3 w-3" />
+                  WS-стаканы · {(wsFeedAgeMs / 1000).toFixed(1)} с назад
+                </span>
+              ) : lastTickMs ? (
                 <span className="ml-2 inline-flex items-center gap-1">
                   <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 pulse-dot" />
                   обновлено {fmtTime(new Date(lastTickMs).toISOString())}
@@ -205,7 +225,10 @@ export function Monitor({
               ) : null}
             </p>
           </div>
-          <StatusPill snap={snapshot} />
+          <div className="flex flex-col items-end gap-1.5">
+            <StatusPill snap={snapshot} />
+            <QuoteSourceBadge snap={snapshot} wsLive={wsFeedAgeMs !== null && snapshot?.quoteSource === "ws"} />
+          </div>
         </CardHeader>
         <CardContent>
           {!snapshot || !snapshot.ok ? (
