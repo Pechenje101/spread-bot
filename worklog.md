@@ -1,4 +1,27 @@
 ---
+Task ID: 3
+Agent: Z.ai (main)
+Task: Добавить подключение бирж Aster и Hyperliquid к spread-боту.
+
+Work Log:
+- Изучил venues/aster.py (Binance-fapi-совместимый, ключи ASTER_API_KEY/SECRET) и venues/hyperliquid.py (чтение — публичный Info POST; ордера — hyperliquid-python-sdk, HYPERLIQUID_WALLET_ADDRESS + HYPERLIQUID_PRIVATE_KEY / TRADE_SIGNER_URL); оба уже в реестре venues/__init__.py (lazy-load) и в futures_depth.py (aster fapi depth + HL l2Book)
+- Тесты upstream: test_aster_venue + test_hyperliquid_integration + test_spread_convergence — 54/54 PASS
+- Установил hyperliquid-python-sdk 0.24.0 (+eth-account и зависимости) — нужен только для live-ордеров/баланса HL
+- scripts/check_venues_aster_hl.py: живая проверка обеих бирж — Aster 570 USDT-перпов, HL 235 монет, 157 общих символов; стаканы/тикеры обеих бирж отвечают (латентность 60–200 мс)
+- КРИТИЧЕСКАЯ НАХОДКА: DOOD листингован на HL, но мёртв — dayNtlVlm=0, openInterest=0, стакан пуст, mark 0.00141 протух против 0.00206 на Aster. Для DOOD рабочая пара остаётся aster↔bybit
+- scripts/scan_aster_hl_candidates.py: прогнал все 157 общих символов через полный сигнальный путь (VWAP, auto-direction, net_edge с комиссиями aster 0.04 / HL 0.045); 142 вычислимы; сейчас разворотов net_edge>=0.5% нет; MEME +1448% корректно отбракован depth_shortfall; снапшот scripts/scan_aster_hl_snapshot.json
+- templates/config.spread_convergence.aster_hl.json: пара aster↔hyperliquid, symbol SOLUSDT (дефолт — глубокий стакан; DOOD недоступен на HL), пороги 0.5/0.2, объём 1000, комиссии, _note-поля
+- Live-проверка полного цикла на SOL aster↔HL: signal (gross -0.0098%, net_edge -0.18%, WAIT) → open dry-run (ledger, VWAP-цены) → list → close --all (capture посчитан) → watcher --once → run_spread_convergence --once (WAIT по порогу). Всё работает
+- README_SPREAD_RU.md: раздел «Подключённые биржи: Aster и Hyperliquid» (ключи, USDC-маржа HL, SDK, 157 символов, сканеры, предупреждение DOOD, круг комиссий 0.17%)
+- Пересобран download/spread_convergence_bot_funding-arb.zip (282 файла, без .git/__pycache__/data/.env)
+
+Stage Summary:
+- Aster и Hyperliquid полностью подключены и проверены живьём: стаканы, сигнал, dry-run цикл open→ledger→close, watcher, раннер
+- Для live HL: pip install hyperliquid-python-sdk + HYPERLIQUID_WALLET_ADDRESS/HYPERLIQUID_PRIVATE_KEY в scripts/.env + USDC на HL-аккаунте (маржа HL в USDC, не USDT); для live Aster: ASTER_API_KEY/SECRET
+- Готовый конфиг пары: templates/config.spread_convergence.aster_hl.json (дефолт SOLUSDT); DOOD на HL не торгуется
+- Инструменты: check_venues_aster_hl.py (подключение/общие символы), scan_aster_hl_candidates.py (скан спредов всех 157 символов)
+
+---
 Task ID: 2
 Agent: Z.ai (main)
 Task: Взять counterfactual5/funding-arb за основу и создать бота spread-стратегии (вход при расхождении цен, выход при схождении) с конфигурируемыми порогами, монетой и биржами.
