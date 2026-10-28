@@ -219,11 +219,13 @@ export class VenueStream {
     let added = false;
     for (const b of bases) {
       const base = b.toUpperCase();
+      // Re-requested (engine tick / browser subscribe) → give a culled symbol
+      // a fresh chance: a transient outage must not disable it forever.
+      this.disabled.delete(base);
+      this.baseFailures.delete(base);
       if (this.bases.has(base)) continue;
       this.bases.add(base);
       this.states.set(base, new BookState());
-      this.disabled.delete(base);
-      this.baseFailures.delete(base);
       added = true;
     }
     if (added && this.loopPromise) {

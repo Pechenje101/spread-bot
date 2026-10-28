@@ -381,19 +381,21 @@ export async function closePosition(
     const pos = await db.position.findUnique({ where: { id: positionId } });
     if (!pos || pos.status !== "open") return { ok: false, reason: "Позиция не найдена или уже закрыта" };
 
-    const venues: [VenueId, VenueId] = [s.venueA as VenueId, s.venueB as VenueId];
-    const { a, b, errors } = await fetchBooksAuto(venues, pos.symbol);
+    // Закрываем по ПАРЕ ПОЗИЦИИ, а не по текущим настройкам: пользователь мог
+    // сменить venueA/venueB при открытой позиции — чужие стаканы дадут ложный exit.
+    const posVenues: [VenueId, VenueId] = [pos.venueLong, pos.venueShort] as [VenueId, VenueId];
+    const { a, b, errors } = await fetchBooksAuto(posVenues, pos.symbol);
     if (!a || !b)
       return {
         ok: false,
         reason: `Стакан недоступен: ${[
-          errors.a ? `${s.venueA}: ${errors.a}` : "",
-          errors.b ? `${s.venueB}: ${errors.b}` : "",
+          errors.a ? `${pos.venueLong}: ${errors.a}` : "",
+          errors.b ? `${pos.venueShort}: ${errors.b}` : "",
         ].filter(Boolean).join("; ")}`,
       };
 
-    const bookLong = pos.venueLong === s.venueA ? a : b;
-    const bookShort = pos.venueLong === s.venueA ? b : a;
+    const bookLong = a;
+    const bookShort = b;
     const exit: ExitSignal = computeExitSignal(
       { qtyBase: pos.qtyBase, entrySpreadPct: pos.entrySpreadPct },
       bookLong,
@@ -596,7 +598,12 @@ export async function tick(activeSymbol?: string): Promise<TickResult> {
         );
         unrealizedSum += unrl;
         const holdMinutes = (Date.now() - pos.openedAt.getTime()) / 60000;
-        const stopHit = s.stopLossWidenPct > 0 && sig.ok && sig.grossEntrySpreadPct >= pos.entrySpreadPct + s.stopLossWidenPct;
+        // Stop-loss считается по ИСПОЛНЯЕМОМУ EXIT-спреду открытой позиции
+        // (сколько стоит закрыться сейчас), а не по текущему входному сигналу:
+        // sig.grossEntrySpreadPct — спред ОТКРЫТИЯ новой сделки, у позиции своя сторона книги.
+        const stopHit =
+          s.stopLossWidenPct > 0 &&
+          exit.exitSpreadPct >= pos.entrySpreadPct + s.stopLossWidenPct;
         const holdHit = s.maxHoldMinutes > 0 && holdMinutes >= s.maxHoldMinutes;
         const exitNow = exit.exitSpreadPct <= s.exitThresholdPct;
         snap.position = {

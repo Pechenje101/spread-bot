@@ -149,9 +149,11 @@ export function Terminal() {
             row.feesOpenUsd -
             feesClose;
           const holdMinutes = (Date.now() - new Date(row.openedAt).getTime()) / 60000;
+          // Stop-loss по исполняемому EXIT-спреду позиции (паритет с engine.ts):
+          // входной сигнал новой сделки — не то же самое, что цена закрытия позиции.
           const stopHit =
             settings.stopLossWidenPct > 0 &&
-            sigFull.grossEntrySpreadPct >= row.entrySpreadPct + settings.stopLossWidenPct;
+            exit.exitSpreadPct >= row.entrySpreadPct + settings.stopLossWidenPct;
           const holdHit = settings.maxHoldMinutes > 0 && holdMinutes >= settings.maxHoldMinutes;
           const exitNow = exit.exitSpreadPct <= settings.exitThresholdPct;
           snap.position = {
