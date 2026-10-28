@@ -1,4 +1,27 @@
 ---
+Task ID: 6
+Agent: Z.ai (main)
+Task: Два режима торговли — demo (бумажная торговля, любые суммы и монеты) и real (реальные ордера).
+
+Work Log:
+- core/trading_mode.py: resolve_mode() с приоритетом FARB_MODE env → FARB_LIVE/FARB_DRY_RUN env → config "mode" → config "dry_run" (legacy) → default demo; ledger_path_for() (positions.demo.json / positions.json); VENUE_CRED_KEYS для 9 бирж + missing_credentials(); assert_real_mode_ready() — fail-fast без ключей + интерактивное подтверждение (FARB_LIVE_CONFIRM=1 для systemd); position_mode() для legacy-записей (dry_run bool → demo/real, безопасный дефолт demo)
+- core/demo_account.py: виртуальный счёт (demo_account.json, атомарная запись): starting/balance, gross/fees/net PnL, wins/losses, история до 1000 записей; compute_close_pnl — gross по обеим ногам (exit−entry цены), fees = 4 taker-филла × notional × takerFeePct из конфига; record_demo_close, reset_demo_account, demo_summary (winrate, return%); стартовый баланс sticky к правкам конфига (меняется только через reset)
+- spread_convergence_executor.py: open/close принимают mode (явный > derived из dry_run); в позицию пишется "mode"; demo: min-notional → warning вместо abort («любые суммы»), после открытия лог [DEMO] balance/locked/free (margin 1x, negative free = предупреждение); demo-close: PnL по исполняемым ценам закрытия (compute_exit_signal long/short_exit_price) минус круг комиссий, поля gross_pnl_usd/fees_usd/net_pnl_usd/balance_after_usdt в close_info; legacy dry_run-позиции закрываются как demo (учёт по position_mode)
+- run_spread_convergence.py: режим через resolve_mode, ledger по режиму, real → assert_real_mode_ready до цикла; journal пишет "mode"; баннер mode=DEMO/REAL (source)
+- spread_watcher.py: КЛЮЧЕВАЯ правка — demo-позиции исключены из биржевой проверки ног (виртуальные ноги давали бы ложное both_missing → wrongful close); venue-снапшоты запрашиваются только для real-позиций; exit-условия (схождение/стоп/максхолд/скью) работают для обоих режимов
+- cli/spread_trade.py: флаги --demo/--live (взаимоисключающие) на open/close/list; open --trade-usd — разовый объём любой суммы (сигнал считается с той же суммой — найден и исправлен баг рассинхрона sizing: сигнал был по конфигу, позиция по оверрайду); новая команда demo (--reset, --starting-balance, --last N: баланс, gross/fees/net, winrate, история сделок); list по ledger активного режима (+--ledger demo|real, демо-сводка внизу)
+- templates (оба конфига): "mode": "demo" + _modeNote, demoStartingBalanceUsdt 10000 + note, dry_run помечен legacy
+- Тесты test_trading_modes.py (20 hermetic): приоритеты resolve_mode, position_mode legacy, distinct ledger, missing_credentials, compute_close_pnl hand-computed ($1.00 gross / $0.191025 fees), demo account sticky/reset/corrupt-recreate, executor demo open (mode в записи, [DEMO] баланс, изоляция ledger), min-notional demo-warning vs real-abort, demo close с патчем fetch_books (PnL и баланс сходятся), legacy-позиция закрывается как demo, watcher не ходит в API для demo-ног
+- Smoke live: demo reset 1000 → open ERA --trade-usd 300 (qty 3580 = $300, locked 600/free 400) → close (net −1.8895 = gross −1.3194 − fees 0.5701; fees = ровно $600×(0.04%+0.055%)×2) → demo-статистика/история; open --live без ключей → SystemExit с перечнем недостающих ключей; runner --once в demo (баннер mode=DEMO, journal mode=demo); runner FARB_MODE=real без ключей → fail-fast
+- Прогон: 407/407 (387 старых + 20 новых); README_SPREAD_RU.md — раздел «Два режима: demo и real», таблица конфига, ledger-раздел, CLI-примеры, счётчик тестов; zip пересобран (286 файлов)
+
+Stage Summary:
+- У бота два явных режима: demo (дефолт: реальные стаканы/VWAP-цены, виртуальный баланс, любые суммы через --trade-usd и любые монеты, без ключей, отдельный ledger + демо-счёт с PnL/fees/winrate) и real (реальные ордера, fail-fast проверка ключей обеих бирж, интерактивное подтверждение)
+- Изоляция полная: positions.demo.json vs positions.json; демо-учёт PnL сопоставим с реалом (исполняемые цены закрытия + круг taker-комиссий из конфига)
+- Исправлен латентный баг старого watcher: dry-run-позиции могли ложно закрываться через both_missing при настроенных ключах
+- Приоритет режима: FARB_MODE env > CLI --demo/--live > config mode > config dry_run (legacy) > demo
+
+---
 Task ID: 5
 Agent: Z.ai (main)
 Task: Бэктест бота на ERAUSDT (Aster ↔ Bybit), 24 часа, вход 0.6% / выход 0.2% — PDF-отчёт + CSV сделок.
