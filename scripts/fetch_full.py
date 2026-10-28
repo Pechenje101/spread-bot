@@ -34,9 +34,10 @@ def get(url, params=None, retries=3, timeout=25):
 def main():
     symbol = sys.argv[1].upper() if len(sys.argv) > 1 else "DOODUSDT"
     prefix = sys.argv[2] if len(sys.argv) > 2 else symbol.lower().replace("usdt", "") + "_full"
+    days = float(sys.argv[3]) if len(sys.argv) > 3 else 1.0
 
     now_ms = int(time.time() * 1000)
-    start_ms = now_ms - 24 * 3600 * 1000
+    start_ms = now_ms - int(days * 24 * 3600 * 1000)
     start_ms -= start_ms % 60000
 
     # --- Bybit 1m klines (paginated, max 1000/call, newest first) ---
@@ -59,9 +60,21 @@ def main():
            float(r[5]), float(r[6])] for r in bb_rows]
     bb.sort(key=lambda x: x[0])
 
-    # --- Aster 1m klines (Binance-compatible, max 1500/call) ---
-    aa_raw = get(ASTER + "/fapi/v1/klines", dict(
-        symbol=symbol, interval="1m", startTime=start_ms, endTime=now_ms, limit=1500))
+    # --- Aster 1m klines (Binance-compatible, max 1500/call, paginated) ---
+    aa_raw = []
+    cursor = start_ms
+    while True:
+        part = get(ASTER + "/fapi/v1/klines", dict(
+            symbol=symbol, interval="1m", startTime=cursor, endTime=now_ms, limit=1500))
+        if not part:
+            break
+        aa_raw.extend(part)
+        if len(part) < 1500:
+            break
+        cursor = part[-1][0] + 60000
+        if cursor >= now_ms:
+            break
+        time.sleep(0.2)
     aa = [[int(r[0]), float(r[1]), float(r[2]), float(r[3]), float(r[4]),
            float(r[5]), int(r[6]), float(r[7])] for r in aa_raw]
 
