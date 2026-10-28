@@ -1,0 +1,1347 @@
+{
+ "params": {
+  "symbol": "DOODUSDT",
+  "exchanges": "AsterDex vs Bybit",
+  "window_MSK": "28.10.2026 00:41 — 29.10.2026 00:40",
+  "minutes": 1440,
+  "entry_pct": 0.7,
+  "exit_pct": 0.2,
+  "fee_aster_general_pct": 0.04,
+  "fee_aster_groupb_pct": 0.1,
+  "fee_bybit_pct": 0.055,
+  "funding_settlements_in_window": 36,
+  "funding_events": [
+   {
+    "ts": 1793120400000,
+    "venue": "aster",
+    "rate": -0.0012904
+   },
+   {
+    "ts": 1793124000000,
+    "venue": "aster",
+    "rate": -0.00122236
+   },
+   {
+    "ts": 1793127600000,
+    "venue": "aster",
+    "rate": -0.00111183
+   },
+   {
+    "ts": 1793131200000,
+    "venue": "aster",
+    "rate": -0.001066
+   },
+   {
+    "ts": 1793131200000,
+    "venue": "bybit",
+    "rate": -0.00481409
+   },
+   {
+    "ts": 1793134800000,
+    "venue": "aster",
+    "rate": -0.00108564
+   },
+   {
+    "ts": 1793138400000,
+    "venue": "aster",
+    "rate": -0.00104024
+   },
+   {
+    "ts": 1793142000000,
+    "venue": "aster",
+    "rate": -0.00118991
+   },
+   {
+    "ts": 1793145600000,
+    "venue": "aster",
+    "rate": -0.00146598
+   },
+   {
+    "ts": 1793145600000,
+    "venue": "bybit",
+    "rate": -0.00662738
+   },
+   {
+    "ts": 1793149200000,
+    "venue": "aster",
+    "rate": -0.0069643
+   },
+   {
+    "ts": 1793152800000,
+    "venue": "aster",
+    "rate": -0.00278539
+   },
+   {
+    "ts": 1793156400000,
+    "venue": "aster",
+    "rate": -0.00376852
+   },
+   {
+    "ts": 1793160000000,
+    "venue": "aster",
+    "rate": -0.00313925
+   },
+   {
+    "ts": 1793160000000,
+    "venue": "bybit",
+    "rate": -0.02033096
+   },
+   {
+    "ts": 1793163600000,
+    "venue": "aster",
+    "rate": -0.00331143
+   },
+   {
+    "ts": 1793167200000,
+    "venue": "aster",
+    "rate": -0.00319253
+   },
+   {
+    "ts": 1793170800000,
+    "venue": "aster",
+    "rate": -0.0029949
+   },
+   {
+    "ts": 1793174400000,
+    "venue": "aster",
+    "rate": -0.00269792
+   },
+   {
+    "ts": 1793174400000,
+    "venue": "bybit",
+    "rate": -0.01526722
+   },
+   {
+    "ts": 1793178000000,
+    "venue": "aster",
+    "rate": -0.00290118
+   },
+   {
+    "ts": 1793181600000,
+    "venue": "aster",
+    "rate": -0.00201444
+   },
+   {
+    "ts": 1793185200000,
+    "venue": "aster",
+    "rate": -0.00160647
+   },
+   {
+    "ts": 1793188800000,
+    "venue": "aster",
+    "rate": -0.00115213
+   },
+   {
+    "ts": 1793188800000,
+    "venue": "bybit",
+    "rate": -0.00681634
+   },
+   {
+    "ts": 1793192400000,
+    "venue": "aster",
+    "rate": -0.00140535
+   },
+   {
+    "ts": 1793196000000,
+    "venue": "aster",
+    "rate": -0.00101949
+   },
+   {
+    "ts": 1793199600000,
+    "venue": "aster",
+    "rate": -0.00060764
+   },
+   {
+    "ts": 1793203200000,
+    "venue": "aster",
+    "rate": -0.00049944
+   },
+   {
+    "ts": 1793203200000,
+    "venue": "bybit",
+    "rate": -0.00208022
+   },
+   {
+    "ts": 1793206800000,
+    "venue": "aster",
+    "rate": -0.00054328
+   },
+   {
+    "ts": 1793210400000,
+    "venue": "aster",
+    "rate": -0.00036879
+   },
+   {
+    "ts": 1793214000000,
+    "venue": "aster",
+    "rate": -0.00063393
+   },
+   {
+    "ts": 1793217600000,
+    "venue": "aster",
+    "rate": -0.00038316
+   },
+   {
+    "ts": 1793217600000,
+    "venue": "bybit",
+    "rate": -0.00198472
+   },
+   {
+    "ts": 1793221200000,
+    "venue": "aster",
+    "rate": -0.00022347
+   }
+  ],
+  "slippage_calibration_pct": {
+   "20": {
+    "aster": {
+     "buy": 0.1568217459487584,
+     "sell": 0.15682174594876971
+    },
+    "bybit": {
+     "buy": 0.07578970472957515,
+     "sell": 0.02613012803761952
+    }
+   },
+   "50": {
+    "aster": {
+     "buy": 0.15682174594876971,
+     "sell": 0.1568217459487584
+    },
+    "bybit": {
+     "buy": 0.0773501123595656,
+     "sell": 0.02613012803761952
+    }
+   },
+   "100": {
+    "aster": {
+     "buy": 0.15682174594876971,
+     "sell": 0.1568217459487584
+    },
+    "bybit": {
+     "buy": 0.07787024823621774,
+     "sell": 0.02613012803761952
+    }
+   },
+   "500": {
+    "aster": {
+     "buy": 0.15682174594876971,
+     "sell": 0.15682174594876971
+    },
+    "bybit": {
+     "buy": 0.07828635693754626,
+     "sell": 0.048684148419117015
+    }
+   },
+   "1000": {
+    "aster": {
+     "buy": 0.17797620240458514,
+     "sell": 0.15682174594876971
+    },
+    "bybit": {
+     "buy": 0.07833837052521941,
+     "sell": 0.0635372662659878
+    }
+   }
+  },
+  "mid_prices_now": {
+   "aster": 0.001913,
+   "bybit": 0.0019134999999999998
+  }
+ },
+ "runs": {
+  "A_base": {
+   "stats": {
+    "scenario": "Mode A, $1000/leg",
+    "n_trades": 17,
+    "wins": 9,
+    "losses": 8,
+    "winrate_pct": 52.9,
+    "gross_raw_usd": 123.68,
+    "slippage_usd": 81.24,
+    "fees_usd": 32.3,
+    "funding_usd": -21.81,
+    "net_usd": -11.65,
+    "avg_net_usd": -0.69,
+    "best": 3.81,
+    "worst": -17.54,
+    "avg_dur_min": 37.1,
+    "max_dur_min": 175,
+    "max_mae_pp": 1.18,
+    "forced": 0,
+    "time_in_pos_pct": 43.8
+   },
+   "trades": [
+    {
+     "n": 1,
+     "mode": "A",
+     "N": 1000,
+     "dir": "long_aster_short_bybit",
+     "t_in": 1793138520000,
+     "t_out": 1793140260000,
+     "dur_min": 29,
+     "s_in": -0.825,
+     "s_out": 0.141,
+     "L_in": 0.0020476378335771493,
+     "S_in": 0.002059690496942258,
+     "L_out": 0.0021266596968112913,
+     "S_out": 0.0021286662571410714,
+     "exec_entry_spread": 0.589,
+     "exec_exit_spread": 0.094,
+     "gross_raw": 10.05,
+     "slippage_usd": -4.95,
+     "fees_usd": 1.9,
+     "funding_usd": 0.0,
+     "fund_detail": [],
+     "net_usd": 3.2,
+     "mae_spread_pp": 0.0,
+     "forced": false
+    },
+    {
+     "n": 2,
+     "mode": "A",
+     "N": 1000,
+     "dir": "long_aster_short_bybit",
+     "t_in": 1793140620000,
+     "t_out": 1793140680000,
+     "dur_min": 1,
+     "s_in": -0.847,
+     "s_out": 0.094,
+     "L_in": 0.00210974817882264,
+     "S_in": 0.0021226504684645105,
+     "L_out": 0.002120669106116048,
+     "S_out": 0.0021236623402225456,
+     "exec_entry_spread": 0.612,
+     "exec_exit_spread": 0.141,
+     "gross_raw": 9.49,
+     "slippage_usd": -4.79,
+     "fees_usd": 1.9,
+     "funding_usd": 0.0,
+     "fund_detail": [],
+     "net_usd": 2.8,
+     "mae_spread_pp": 0.0,
+     "forced": false
+    },
+    {
+     "n": 3,
+     "mode": "A",
+     "N": 1000,
+     "dir": "long_aster_short_bybit",
+     "t_in": 1793142240000,
+     "t_out": 1793143980000,
+     "dur_min": 29,
+     "s_in": -0.754,
+     "s_out": -0.194,
+     "L_in": 0.00210974817882264,
+     "S_in": 0.002120651739209836,
+     "L_out": 0.0020547726084683745,
+     "S_out": 0.00206361533720023,
+     "exec_entry_spread": 0.517,
+     "exec_exit_spread": 0.43,
+     "gross_raw": 5.48,
+     "slippage_usd": -4.65,
+     "fees_usd": 1.9,
+     "funding_usd": 0.0,
+     "fund_detail": [],
+     "net_usd": -1.06,
+     "mae_spread_pp": 0.156,
+     "forced": false
+    },
+    {
+     "n": 4,
+     "mode": "A",
+     "N": 1000,
+     "dir": "long_aster_short_bybit",
+     "t_in": 1793146080000,
+     "t_out": 1793147640000,
+     "dur_min": 26,
+     "s_in": -0.708,
+     "s_out": -0.18,
+     "L_in": 0.0021087463990606165,
+     "S_in": 0.002118653009955161,
+     "L_out": 0.0022205122843700995,
+     "S_out": 0.002229745378895302,
+     "exec_entry_spread": 0.47,
+     "exec_exit_spread": 0.416,
+     "gross_raw": 5.59,
+     "slippage_usd": -5.02,
+     "fees_usd": 1.9,
+     "funding_usd": 0.0,
+     "fund_detail": [],
+     "net_usd": -1.33,
+     "mae_spread_pp": 0.978,
+     "forced": false
+    },
+    {
+     "n": 5,
+     "mode": "A",
+     "N": 1000,
+     "dir": "long_aster_short_bybit",
+     "t_in": 1793148240000,
+     "t_out": 1793148420000,
+     "dur_min": 3,
+     "s_in": -0.771,
+     "s_out": -0.192,
+     "L_in": 0.0020626645300075106,
+     "S_in": 0.0020736816017249806,
+     "L_out": 0.0020767381076842654,
+     "S_out": 0.0020856325716417457,
+     "exec_entry_spread": 0.534,
+     "exec_exit_spread": 0.428,
+     "gross_raw": 5.86,
+     "slippage_usd": -4.8,
+     "fees_usd": 1.9,
+     "funding_usd": 0.0,
+     "fund_detail": [],
+     "net_usd": -0.84,
+     "mae_spread_pp": 0.0,
+     "forced": false
+    },
+    {
+     "n": 6,
+     "mode": "A",
+     "N": 1000,
+     "dir": "long_aster_short_bybit",
+     "t_in": 1793151240000,
+     "t_out": 1793152320000,
+     "dur_min": 18,
+     "s_in": -0.717,
+     "s_out": 0.134,
+     "L_in": 0.002219943952645286,
+     "S_in": 0.002230581848216943,
+     "L_out": 0.0022404809200209097,
+     "S_out": 0.0022427555628834702,
+     "exec_entry_spread": 0.479,
+     "exec_exit_spread": 0.102,
+     "gross_raw": 8.6,
+     "slippage_usd": -4.81,
+     "fees_usd": 1.9,
+     "funding_usd": 0.0,
+     "fund_detail": [],
+     "net_usd": 1.89,
+     "mae_spread_pp": 0.0,
+     "forced": false
+    },
+    {
+     "n": 7,
+     "mode": "A",
+     "N": 1000,
+     "dir": "long_aster_short_bybit",
+     "t_in": 1793152620000,
+     "t_out": 1793152740000,
+     "dur_min": 2,
+     "s_in": -0.903,
+     "s_out": -0.136,
+     "L_in": 0.0021979047978807568,
+     "S_in": 0.0022125932849248707,
+     "L_out": 0.0021915577626764244,
+     "S_out": 0.002199721877384144,
+     "exec_entry_spread": 0.668,
+     "exec_exit_spread": 0.373,
+     "gross_raw": 7.68,
+     "slippage_usd": -4.75,
+     "fees_usd": 1.9,
+     "funding_usd": 2.79,
+     "fund_detail": [
+      {
+       "ts": 1793152800000,
+       "venue": "aster",
+       "rate": -0.00278539,
+       "usd": 2.7854
+      }
+     ],
+     "net_usd": 3.81,
+     "mae_spread_pp": 0.0,
+     "forced": false
+    },
+    {
+     "n": 8,
+     "mode": "A",
+     "N": 1000,
+     "dir": "long_aster_short_bybit",
+     "t_in": 1793152920000,
+     "t_out": 1793153340000,
+     "dur_min": 7,
+     "s_in": -0.829,
+     "s_out": -0.141,
+     "L_in": 0.002157833607399795,
+     "S_in": 0.0021706199705767027,
+     "L_out": 0.0021156769472033456,
+     "S_out": 0.0021236623402225456,
+     "exec_entry_spread": 0.593,
+     "exec_exit_spread": 0.377,
+     "gross_raw": 6.77,
+     "slippage_usd": -4.67,
+     "fees_usd": 1.9,
+     "funding_usd": 0.0,
+     "fund_detail": [],
+     "net_usd": 0.2,
+     "mae_spread_pp": 0.0,
+     "forced": false
+    },
+    {
+     "n": 9,
+     "mode": "A",
+     "N": 1000,
+     "dir": "long_aster_short_bybit",
+     "t_in": 1793153460000,
+     "t_out": 1793154300000,
+     "dur_min": 14,
+     "s_in": -0.75,
+     "s_out": -0.145,
+     "L_in": 0.002121769535966929,
+     "S_in": 0.0021326441147378836,
+     "L_out": 0.0020587663355985364,
+     "S_out": 0.0020666176873513457,
+     "exec_entry_spread": 0.513,
+     "exec_exit_spread": 0.381,
+     "gross_raw": 5.89,
+     "slippage_usd": -4.63,
+     "fees_usd": 1.9,
+     "funding_usd": 0.0,
+     "fund_detail": [],
+     "net_usd": -0.63,
+     "mae_spread_pp": 0.258,
+     "forced": false
+    },
+    {
+     "n": 10,
+     "mode": "A",
+     "N": 1000,
+     "dir": "long_aster_short_bybit",
+     "t_in": 1793154840000,
+     "t_out": 1793156220000,
+     "dur_min": 23,
+     "s_in": -0.993,
+     "s_out": 0.0,
+     "L_in": 0.002097726821678352,
+     "S_in": 0.0021136561868184745,
+     "L_out": 0.002155614218504966,
+     "S_out": 0.0021606913254196393,
+     "exec_entry_spread": 0.759,
+     "exec_exit_spread": 0.236,
+     "gross_raw": 10.24,
+     "slippage_usd": -4.89,
+     "fees_usd": 1.9,
+     "funding_usd": 0.0,
+     "fund_detail": [],
+     "net_usd": 3.44,
+     "mae_spread_pp": 0.194,
+     "forced": false
+    },
+    {
+     "n": 11,
+     "mode": "A",
+     "N": 1000,
+     "dir": "long_aster_short_bybit",
+     "t_in": 1793156400000,
+     "t_out": 1793160600000,
+     "dur_min": 70,
+     "s_in": -0.828,
+     "s_out": -0.193,
+     "L_in": 0.0021588353871618187,
+     "S_in": 0.00217161933520404,
+     "L_out": 0.0020667537898588603,
+     "S_out": 0.002075624737804693,
+     "exec_entry_spread": 0.592,
+     "exec_exit_spread": 0.429,
+     "gross_raw": 6.12,
+     "slippage_usd": -4.57,
+     "fees_usd": 1.9,
+     "funding_usd": -17.19,
+     "fund_detail": [
+      {
+       "ts": 1793160000000,
+       "venue": "aster",
+       "rate": -0.00313925,
+       "usd": 3.1393
+      },
+      {
+       "ts": 1793160000000,
+       "venue": "bybit",
+       "rate": -0.02033096,
+       "usd": -20.331
+      }
+     ],
+     "net_usd": -17.54,
+     "mae_spread_pp": 1.184,
+     "forced": false
+    },
+    {
+     "n": 12,
+     "mode": "A",
+     "N": 1000,
+     "dir": "long_aster_short_bybit",
+     "t_in": 1793163900000,
+     "t_out": 1793165940000,
+     "dur_min": 34,
+     "s_in": -0.779,
+     "s_out": -0.193,
+     "L_in": 0.0020406253752429816,
+     "S_in": 0.0020516955799235593,
+     "L_out": 0.0020687506534239415,
+     "S_out": 0.0020776263045721036,
+     "exec_entry_spread": 0.542,
+     "exec_exit_spread": 0.429,
+     "gross_raw": 5.98,
+     "slippage_usd": -4.84,
+     "fees_usd": 1.9,
+     "funding_usd": 0.0,
+     "fund_detail": [],
+     "net_usd": -0.76,
+     "mae_spread_pp": 0.09,
+     "forced": false
+    },
+    {
+     "n": 13,
+     "mode": "A",
+     "N": 1000,
+     "dir": "long_aster_short_bybit",
+     "t_in": 1793166120000,
+     "t_out": 1793176620000,
+     "dur_min": 175,
+     "s_in": -0.725,
+     "s_out": -0.097,
+     "L_in": 0.002056653851435366,
+     "S_in": 0.002066686049333619,
+     "L_out": 0.00206575535807632,
+     "S_out": 0.0020726223876535773,
+     "exec_entry_spread": 0.488,
+     "exec_exit_spread": 0.332,
+     "gross_raw": 6.34,
+     "slippage_usd": -4.79,
+     "fees_usd": 1.9,
+     "funding_usd": -6.38,
+     "fund_detail": [
+      {
+       "ts": 1793167200000,
+       "venue": "aster",
+       "rate": -0.00319253,
+       "usd": 3.1925
+      },
+      {
+       "ts": 1793170800000,
+       "venue": "aster",
+       "rate": -0.0029949,
+       "usd": 2.9949
+      },
+      {
+       "ts": 1793174400000,
+       "venue": "aster",
+       "rate": -0.00269792,
+       "usd": 2.6979
+      },
+      {
+       "ts": 1793174400000,
+       "venue": "bybit",
+       "rate": -0.01526722,
+       "usd": -15.2672
+      }
+     ],
+     "net_usd": -6.73,
+     "mae_spread_pp": 0.789,
+     "forced": false
+    },
+    {
+     "n": 14,
+     "mode": "A",
+     "N": 1000,
+     "dir": "long_aster_short_bybit",
+     "t_in": 1793179320000,
+     "t_out": 1793183580000,
+     "dur_min": 71,
+     "s_in": -0.862,
+     "s_out": -0.146,
+     "L_in": 0.0020736841073897747,
+     "S_in": 0.0020866733418803663,
+     "L_out": 0.00204578672242551,
+     "S_out": 0.0020536075033631774,
+     "exec_entry_spread": 0.626,
+     "exec_exit_spread": 0.382,
+     "gross_raw": 7.1,
+     "slippage_usd": -4.7,
+     "fees_usd": 1.9,
+     "funding_usd": 2.01,
+     "fund_detail": [
+      {
+       "ts": 1793181600000,
+       "venue": "aster",
+       "rate": -0.00201444,
+       "usd": 2.0144
+      }
+     ],
+     "net_usd": 2.51,
+     "mae_spread_pp": 0.161,
+     "forced": false
+    },
+    {
+     "n": 15,
+     "mode": "A",
+     "N": 1000,
+     "dir": "long_aster_short_bybit",
+     "t_in": 1793184600000,
+     "t_out": 1793189160000,
+     "dur_min": 76,
+     "s_in": -0.723,
+     "s_out": -0.192,
+     "L_in": 0.0020636663097695347,
+     "S_in": 0.0020736816017249806,
+     "L_out": 0.0020797334030318872,
+     "S_out": 0.0020886349217928615,
+     "exec_entry_spread": 0.485,
+     "exec_exit_spread": 0.428,
+     "gross_raw": 5.38,
+     "slippage_usd": -4.81,
+     "fees_usd": 1.9,
+     "funding_usd": -4.06,
+     "fund_detail": [
+      {
+       "ts": 1793185200000,
+       "venue": "aster",
+       "rate": -0.00160647,
+       "usd": 1.6065
+      },
+      {
+       "ts": 1793188800000,
+       "venue": "aster",
+       "rate": -0.00115213,
+       "usd": 1.1521
+      },
+      {
+       "ts": 1793188800000,
+       "venue": "bybit",
+       "rate": -0.00681634,
+       "usd": -6.8163
+      }
+     ],
+     "net_usd": -5.38,
+     "mae_spread_pp": 0.283,
+     "forced": false
+    },
+    {
+     "n": 16,
+     "mode": "A",
+     "N": 1000,
+     "dir": "long_aster_short_bybit",
+     "t_in": 1793194320000,
+     "t_out": 1793194920000,
+     "dur_min": 10,
+     "s_in": -0.922,
+     "s_out": -0.155,
+     "L_in": 0.0019384438395165288,
+     "S_in": 0.0019517591171898253,
+     "L_out": 0.0019259749085206483,
+     "S_out": 0.0019335134973185472,
+     "exec_entry_spread": 0.687,
+     "exec_exit_spread": 0.391,
+     "gross_raw": 7.65,
+     "slippage_usd": -4.74,
+     "fees_usd": 1.9,
+     "funding_usd": 0.0,
+     "fund_detail": [],
+     "net_usd": 1.02,
+     "mae_spread_pp": 0.0,
+     "forced": false
+    },
+    {
+     "n": 17,
+     "mode": "A",
+     "N": 1000,
+     "dir": "long_aster_short_bybit",
+     "t_in": 1793195520000,
+     "t_out": 1793198040000,
+     "dur_min": 42,
+     "s_in": -0.93,
+     "s_out": 0.0,
+     "L_in": 0.001920411803800096,
+     "S_in": 0.0019337705538977532,
+     "L_out": 0.001946941975953999,
+     "S_out": 0.0019515275982252417,
+     "exec_entry_spread": 0.696,
+     "exec_exit_spread": 0.236,
+     "gross_raw": 9.46,
+     "slippage_usd": -4.83,
+     "fees_usd": 1.9,
+     "funding_usd": 1.02,
+     "fund_detail": [
+      {
+       "ts": 1793196000000,
+       "venue": "aster",
+       "rate": -0.00101949,
+       "usd": 1.0195
+      }
+     ],
+     "net_usd": 3.75,
+     "mae_spread_pp": 0.203,
+     "forced": false
+    }
+   ],
+   "open_pos": null,
+   "missed_signals_invalid_min": 141
+  },
+  "B_base": {
+   "stats": {
+    "scenario": "Mode B, $1000/leg",
+    "n_trades": 2,
+    "wins": 1,
+    "losses": 1,
+    "winrate_pct": 50.0,
+    "gross_raw_usd": 29.77,
+    "slippage_usd": 9.32,
+    "fees_usd": 3.8,
+    "funding_usd": -15.64,
+    "net_usd": 1.01,
+    "avg_net_usd": 0.5,
+    "best": 8.35,
+    "worst": -7.34,
+    "avg_dur_min": 309.0,
+    "max_dur_min": 589,
+    "max_mae_pp": 0.82,
+    "forced": 0,
+    "time_in_pos_pct": 42.9
+   },
+   "trades": [
+    {
+     "n": 1,
+     "mode": "B",
+     "N": 1000,
+     "dir": "long_aster_short_bybit",
+     "t_in": 1793146440000,
+     "t_out": 1793148180000,
+     "dur_min": 29,
+     "s_in": -1.216,
+     "s_out": 0.284,
+     "L_in": 0.0021167606371568087,
+     "S_in": 0.0021376409378745702,
+     "L_out": 0.002117673810768427,
+     "S_out": 0.0021166568565366087,
+     "exec_entry_spread": 0.986,
+     "exec_exit_spread": -0.048,
+     "gross_raw": 15.01,
+     "slippage_usd": -4.76,
+     "fees_usd": 1.9,
+     "funding_usd": 0.0,
+     "fund_detail": [],
+     "net_usd": 8.35,
+     "mae_spread_pp": 0.47,
+     "forced": false
+    },
+    {
+     "n": 2,
+     "mode": "B",
+     "N": 1000,
+     "dir": "long_aster_short_bybit",
+     "t_in": 1793155020000,
+     "t_out": 1793190360000,
+     "dur_min": 589,
+     "s_in": -1.187,
+     "s_out": 0.351,
+     "L_in": 0.0020847036847720392,
+     "S_in": 0.002104661905172438,
+     "L_out": 0.002000857292211187,
+     "S_out": 0.001998564417259389,
+     "exec_entry_spread": 0.957,
+     "exec_exit_spread": -0.115,
+     "gross_raw": 14.76,
+     "slippage_usd": -4.56,
+     "fees_usd": 1.9,
+     "funding_usd": -15.64,
+     "fund_detail": [
+      {
+       "ts": 1793156400000,
+       "venue": "aster",
+       "rate": -0.00376852,
+       "usd": 3.7685
+      },
+      {
+       "ts": 1793160000000,
+       "venue": "aster",
+       "rate": -0.00313925,
+       "usd": 3.1393
+      },
+      {
+       "ts": 1793160000000,
+       "venue": "bybit",
+       "rate": -0.02033096,
+       "usd": -20.331
+      },
+      {
+       "ts": 1793163600000,
+       "venue": "aster",
+       "rate": -0.00331143,
+       "usd": 3.3114
+      },
+      {
+       "ts": 1793167200000,
+       "venue": "aster",
+       "rate": -0.00319253,
+       "usd": 3.1925
+      },
+      {
+       "ts": 1793170800000,
+       "venue": "aster",
+       "rate": -0.0029949,
+       "usd": 2.9949
+      },
+      {
+       "ts": 1793174400000,
+       "venue": "aster",
+       "rate": -0.00269792,
+       "usd": 2.6979
+      },
+      {
+       "ts": 1793174400000,
+       "venue": "bybit",
+       "rate": -0.01526722,
+       "usd": -15.2672
+      },
+      {
+       "ts": 1793178000000,
+       "venue": "aster",
+       "rate": -0.00290118,
+       "usd": 2.9012
+      },
+      {
+       "ts": 1793181600000,
+       "venue": "aster",
+       "rate": -0.00201444,
+       "usd": 2.0144
+      },
+      {
+       "ts": 1793185200000,
+       "venue": "aster",
+       "rate": -0.00160647,
+       "usd": 1.6065
+      },
+      {
+       "ts": 1793188800000,
+       "venue": "aster",
+       "rate": -0.00115213,
+       "usd": 1.1521
+      },
+      {
+       "ts": 1793188800000,
+       "venue": "bybit",
+       "rate": -0.00681634,
+       "usd": -6.8163
+      }
+     ],
+     "net_usd": -7.34,
+     "mae_spread_pp": 0.825,
+     "forced": false
+    }
+   ],
+   "open_pos": null,
+   "missed_signals_invalid_min": 141
+  },
+  "A_base_groupB": {
+   "stats": {
+    "scenario": "Mode A, $1000/leg, Aster Group B (0.1%)",
+    "n_trades": 17,
+    "wins": 9,
+    "losses": 8,
+    "winrate_pct": 52.9,
+    "gross_raw_usd": 123.68,
+    "slippage_usd": 81.24,
+    "fees_usd": 52.7,
+    "funding_usd": -21.81,
+    "net_usd": -32.05,
+    "avg_net_usd": -1.89,
+    "best": 3.81,
+    "worst": -17.54,
+    "avg_dur_min": 37.1,
+    "max_dur_min": 175,
+    "max_mae_pp": 1.18,
+    "forced": 0,
+    "time_in_pos_pct": 43.8
+   }
+  },
+  "A_base_qvol50": {
+   "stats": {
+    "scenario": "Mode A $1000, aster qvol>=50$/min",
+    "n_trades": 14,
+    "wins": 7,
+    "losses": 7,
+    "winrate_pct": 50.0,
+    "gross_raw_usd": 99.41,
+    "slippage_usd": 66.75,
+    "fees_usd": 26.6,
+    "funding_usd": -27.96,
+    "net_usd": -21.92,
+    "avg_net_usd": -1.57,
+    "best": 5.49,
+    "worst": -17.54,
+    "avg_dur_min": 45.4,
+    "max_dur_min": 175,
+    "max_mae_pp": 1.18,
+    "forced": 0,
+    "time_in_pos_pct": 44.1
+   },
+   "missed_signals_invalid_min": 166
+  },
+  "A_strict_100": {
+   "stats": {
+    "scenario": "Mode A $100, строго торгуемые (qvol>=100$)",
+    "n_trades": 13,
+    "wins": 7,
+    "losses": 6,
+    "winrate_pct": 53.8,
+    "gross_raw_usd": 8.76,
+    "slippage_usd": 5.45,
+    "fees_usd": 2.47,
+    "funding_usd": -2.29,
+    "net_usd": -1.43,
+    "avg_net_usd": -0.11,
+    "best": 0.44,
+    "worst": -1.7,
+    "avg_dur_min": 45.2,
+    "max_dur_min": 175,
+    "max_mae_pp": 1.18,
+    "forced": 0,
+    "time_in_pos_pct": 40.8,
+    "missed_signals_invalid_min": 171
+   }
+  },
+  "B_strict_100": {
+   "stats": {
+    "scenario": "Mode B $100, строго торгуемые (qvol>=100$)",
+    "n_trades": 2,
+    "wins": 1,
+    "losses": 1,
+    "winrate_pct": 50.0,
+    "gross_raw_usd": 3.06,
+    "slippage_usd": 0.8,
+    "fees_usd": 0.38,
+    "funding_usd": -1.8,
+    "net_usd": 0.09,
+    "avg_net_usd": 0.04,
+    "best": 0.89,
+    "worst": -0.8,
+    "avg_dur_min": 404.5,
+    "max_dur_min": 780,
+    "max_mae_pp": 0.47,
+    "forced": 0,
+    "time_in_pos_pct": 56.2,
+    "missed_signals_invalid_min": 171
+   }
+  },
+  "A_strict_500": {
+   "stats": {
+    "scenario": "Mode A $500, строго торгуемые (qvol>=500$)",
+    "n_trades": 9,
+    "wins": 4,
+    "losses": 5,
+    "winrate_pct": 44.4,
+    "gross_raw_usd": 29.42,
+    "slippage_usd": 19.75,
+    "fees_usd": 8.55,
+    "funding_usd": -8.02,
+    "net_usd": -6.9,
+    "avg_net_usd": -0.77,
+    "best": 2.09,
+    "worst": -7.25,
+    "avg_dur_min": 84.1,
+    "max_dur_min": 390,
+    "max_mae_pp": 1.3,
+    "forced": 0,
+    "time_in_pos_pct": 52.6,
+    "missed_signals_invalid_min": 207
+   }
+  },
+  "B_strict_500": {
+   "stats": {
+    "scenario": "Mode B $500, строго торгуемые (qvol>=500$)",
+    "n_trades": 2,
+    "wins": 1,
+    "losses": 1,
+    "winrate_pct": 50.0,
+    "gross_raw_usd": 15.32,
+    "slippage_usd": 4.21,
+    "fees_usd": 1.9,
+    "funding_usd": -8.98,
+    "net_usd": 0.24,
+    "avg_net_usd": 0.12,
+    "best": 4.35,
+    "worst": -4.11,
+    "avg_dur_min": 404.5,
+    "max_dur_min": 780,
+    "max_mae_pp": 0.47,
+    "forced": 0,
+    "time_in_pos_pct": 56.2,
+    "missed_signals_invalid_min": 207
+   }
+  },
+  "A_strict_1000": {
+   "stats": {
+    "scenario": "Mode A $1000, строго торгуемые (qvol>=1000$)",
+    "n_trades": 8,
+    "wins": 3,
+    "losses": 5,
+    "winrate_pct": 37.5,
+    "gross_raw_usd": 51.26,
+    "slippage_usd": 37.61,
+    "fees_usd": 15.2,
+    "funding_usd": -17.43,
+    "net_usd": -19.0,
+    "avg_net_usd": -2.38,
+    "best": 3.81,
+    "worst": -13.36,
+    "avg_dur_min": 133.6,
+    "max_dur_min": 735,
+    "max_mae_pp": 1.14,
+    "forced": 1,
+    "time_in_pos_pct": 74.2,
+    "missed_signals_invalid_min": 246
+   }
+  },
+  "B_strict_1000": {
+   "stats": {
+    "scenario": "Mode B $1000, строго торгуемые (qvol>=1000$)",
+    "n_trades": 2,
+    "wins": 1,
+    "losses": 1,
+    "winrate_pct": 50.0,
+    "gross_raw_usd": 25.17,
+    "slippage_usd": 8.64,
+    "fees_usd": 3.8,
+    "funding_usd": -17.78,
+    "net_usd": -5.05,
+    "avg_net_usd": -2.53,
+    "best": 6.83,
+    "worst": -11.88,
+    "avg_dur_min": 569.0,
+    "max_dur_min": 1115,
+    "max_mae_pp": 0.56,
+    "forced": 1,
+    "time_in_pos_pct": 79.0,
+    "missed_signals_invalid_min": 246
+   }
+  }
+ },
+ "sensitivity": {
+  "A_20": {
+   "scenario": "A $20",
+   "n_trades": 17,
+   "wins": 9,
+   "losses": 8,
+   "winrate_pct": 52.9,
+   "gross_raw_usd": 2.47,
+   "slippage_usd": 1.39,
+   "fees_usd": 0.68,
+   "funding_usd": -0.43,
+   "net_usd": -0.01,
+   "avg_net_usd": -0.0,
+   "best": 0.09,
+   "worst": -0.34,
+   "avg_dur_min": 37.1,
+   "max_dur_min": 175,
+   "max_mae_pp": 1.18,
+   "forced": 0,
+   "time_in_pos_pct": 43.8,
+   "missed_signals_invalid_min": 141
+  },
+  "B_20": {
+   "scenario": "B $20",
+   "n_trades": 2,
+   "wins": 1,
+   "losses": 1,
+   "winrate_pct": 50.0,
+   "gross_raw_usd": 0.6,
+   "slippage_usd": 0.16,
+   "fees_usd": 0.08,
+   "funding_usd": -0.31,
+   "net_usd": 0.04,
+   "avg_net_usd": 0.02,
+   "best": 0.18,
+   "worst": -0.14,
+   "avg_dur_min": 309.0,
+   "max_dur_min": 589,
+   "max_mae_pp": 0.82,
+   "forced": 0,
+   "time_in_pos_pct": 42.9,
+   "missed_signals_invalid_min": 141
+  },
+  "A_50": {
+   "scenario": "A $50",
+   "n_trades": 17,
+   "wins": 9,
+   "losses": 8,
+   "winrate_pct": 52.9,
+   "gross_raw_usd": 6.16,
+   "slippage_usd": 3.55,
+   "fees_usd": 1.7,
+   "funding_usd": -1.09,
+   "net_usd": -0.09,
+   "avg_net_usd": -0.01,
+   "best": 0.22,
+   "worst": -0.85,
+   "avg_dur_min": 37.1,
+   "max_dur_min": 175,
+   "max_mae_pp": 1.18,
+   "forced": 0,
+   "time_in_pos_pct": 43.8,
+   "missed_signals_invalid_min": 141
+  },
+  "B_50": {
+   "scenario": "B $50",
+   "n_trades": 2,
+   "wins": 1,
+   "losses": 1,
+   "winrate_pct": 50.0,
+   "gross_raw_usd": 1.49,
+   "slippage_usd": 0.41,
+   "fees_usd": 0.2,
+   "funding_usd": -0.78,
+   "net_usd": 0.11,
+   "avg_net_usd": 0.05,
+   "best": 0.45,
+   "worst": -0.34,
+   "avg_dur_min": 309.0,
+   "max_dur_min": 589,
+   "max_mae_pp": 0.82,
+   "forced": 0,
+   "time_in_pos_pct": 42.9,
+   "missed_signals_invalid_min": 141
+  },
+  "A_100": {
+   "scenario": "A $100",
+   "n_trades": 17,
+   "wins": 9,
+   "losses": 8,
+   "winrate_pct": 52.9,
+   "gross_raw_usd": 12.39,
+   "slippage_usd": 7.12,
+   "fees_usd": 3.23,
+   "funding_usd": -2.19,
+   "net_usd": -0.17,
+   "avg_net_usd": -0.01,
+   "best": 0.44,
+   "worst": -1.7,
+   "avg_dur_min": 37.1,
+   "max_dur_min": 175,
+   "max_mae_pp": 1.18,
+   "forced": 0,
+   "time_in_pos_pct": 43.8,
+   "missed_signals_invalid_min": 141
+  },
+  "B_100": {
+   "scenario": "B $100",
+   "n_trades": 2,
+   "wins": 1,
+   "losses": 1,
+   "winrate_pct": 50.0,
+   "gross_raw_usd": 2.98,
+   "slippage_usd": 0.82,
+   "fees_usd": 0.38,
+   "funding_usd": -1.56,
+   "net_usd": 0.21,
+   "avg_net_usd": 0.1,
+   "best": 0.89,
+   "worst": -0.68,
+   "avg_dur_min": 309.0,
+   "max_dur_min": 589,
+   "max_mae_pp": 0.82,
+   "forced": 0,
+   "time_in_pos_pct": 42.9,
+   "missed_signals_invalid_min": 141
+  },
+  "A_500": {
+   "scenario": "A $500",
+   "n_trades": 17,
+   "wins": 9,
+   "losses": 8,
+   "winrate_pct": 52.9,
+   "gross_raw_usd": 61.85,
+   "slippage_usd": 37.53,
+   "fees_usd": 16.15,
+   "funding_usd": -10.91,
+   "net_usd": -2.76,
+   "avg_net_usd": -0.16,
+   "best": 2.09,
+   "worst": -8.6,
+   "avg_dur_min": 37.1,
+   "max_dur_min": 175,
+   "max_mae_pp": 1.18,
+   "forced": 0,
+   "time_in_pos_pct": 43.8,
+   "missed_signals_invalid_min": 141
+  },
+  "B_500": {
+   "scenario": "B $500",
+   "n_trades": 2,
+   "wins": 1,
+   "losses": 1,
+   "winrate_pct": 50.0,
+   "gross_raw_usd": 14.88,
+   "slippage_usd": 4.31,
+   "fees_usd": 1.9,
+   "funding_usd": -7.82,
+   "net_usd": 0.85,
+   "avg_net_usd": 0.42,
+   "best": 4.35,
+   "worst": -3.5,
+   "avg_dur_min": 309.0,
+   "max_dur_min": 589,
+   "max_mae_pp": 0.82,
+   "forced": 0,
+   "time_in_pos_pct": 42.9,
+   "missed_signals_invalid_min": 141
+  },
+  "A_1000": {
+   "scenario": "A $1000",
+   "n_trades": 17,
+   "wins": 9,
+   "losses": 8,
+   "winrate_pct": 52.9,
+   "gross_raw_usd": 123.68,
+   "slippage_usd": 81.24,
+   "fees_usd": 32.3,
+   "funding_usd": -21.81,
+   "net_usd": -11.65,
+   "avg_net_usd": -0.69,
+   "best": 3.81,
+   "worst": -17.54,
+   "avg_dur_min": 37.1,
+   "max_dur_min": 175,
+   "max_mae_pp": 1.18,
+   "forced": 0,
+   "time_in_pos_pct": 43.8,
+   "missed_signals_invalid_min": 141
+  },
+  "B_1000": {
+   "scenario": "B $1000",
+   "n_trades": 2,
+   "wins": 1,
+   "losses": 1,
+   "winrate_pct": 50.0,
+   "gross_raw_usd": 29.77,
+   "slippage_usd": 9.32,
+   "fees_usd": 3.8,
+   "funding_usd": -15.64,
+   "net_usd": 1.01,
+   "avg_net_usd": 0.5,
+   "best": 8.35,
+   "worst": -7.34,
+   "avg_dur_min": 309.0,
+   "max_dur_min": 589,
+   "max_mae_pp": 0.82,
+   "forced": 0,
+   "time_in_pos_pct": 42.9,
+   "missed_signals_invalid_min": 141
+  }
+ },
+ "liquidity": {
+  "aster_minutes_qvol_ge": {
+   "1": 52.8,
+   "20": 42.8,
+   "50": 40.9,
+   "100": 39.7,
+   "200": 34.9,
+   "500": 28.5,
+   "1000": 21.9,
+   "2000": 13.8
+  },
+  "aster_qvol_median_usd": 5.5,
+  "bybit_qvol_median_usd": 8257.1
+ }
+}
