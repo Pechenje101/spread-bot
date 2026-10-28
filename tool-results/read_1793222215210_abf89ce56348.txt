@@ -1,0 +1,814 @@
+     1→#!/usr/bin/env python3
+     2→"""Pure Futures Spread backtest driver -- historical funding rate data replay.
+     3→
+     4→Features:
+     5→  - Loads JSONL-format historical funding rate snapshots (collected by scan_pure_futures_spreads --watch)
+     6→  - Replays spread changes at each timestamp, simulating open/close/hold
+     7→  - Funding accrues per-leg at real settlement intervals (interval_h) on UTC-aligned settlement boundaries,
+     8→    independent of snapshot collection frequency (5-minute and 8-hour collection yield identical results)
+     9→  - settle_mismatch candidates integrate with planner: uses adjusted_net_edge as entry threshold
+    10→  - Statistics: total return, annualized, max drawdown, Sharpe, win rate, average holding time
+    11→
+    12→Usage:
+    13→  # Use existing scanner JSONL data
+    14→  python3 scripts/backtest/backtest_pure_futures_spread.py \
+    15→    --jsonl-file data/pure_futures_spreads.jsonl
+    16→
+    17→  # Fetch exchange historical funding API directly (no collection needed, 6h cache)
+    18→  python3 scripts/backtest/backtest_pure_futures_spread.py \
+    19→    --history-bases BTC,ETH,SOL --history-days 90
+    20→
+    21→  # Specify parameters
+    22→  python3 scripts/backtest/backtest_pure_futures_spread.py \
+    23→    --jsonl-file data/pure_futures_spreads.jsonl \
+    24→    --capital 100000 --trade-usd 5000 --min-spread 0.08 --exit-edge 0.02
+    25→
+    26→  # JSON output
+    27→  python3 scripts/backtest/backtest_pure_futures_spread.py --jsonl-file data/spreads.jsonl --json
+    28→"""
+    29→
+    30→from __future__ import annotations
+    31→
+    32→import argparse
+    33→import json
+    34→import math
+    35→import sys
+    36→from dataclasses import dataclass, field
+    37→from datetime import datetime, timezone
+    38→from pathlib import Path
+    39→from typing import Any
+    40→
+    41→ROOT = Path(__file__).resolve().parent.parent
+    42→if str(ROOT) not in sys.path:
+    43→    sys.path.insert(0, str(ROOT))
+    44→
+    45→from execution.settle_mismatch_planner import (  # noqa: E402
+    46→    _leg_info_from_row,
+    47→    analyze_settle_mismatch,
+    48→)
+    49→
+    50→
+    51→@dataclass
+    52→class OpenPair:
+    53→    """An opened pair in the backtest."""
+    54→
+    55→    pair_id: str
+    56→    base: str
+    57→    long_venue: str
+    58→    short_venue: str
+    59→    direction: str
+    60→    amount_usd: float
+    61→    open_edge_pct: float
+    62→    open_spread_pct: float
+    63→    open_mark_spread_pct: float  # cross-venue mark divergence at entry (for basis risk)
+    64→    open_ts: datetime
+    65→    open_fee_pct: float
+    66→    # Per-leg funding state (interval-accurate accrual)
+    67→    long_rate_pct: float = 0.0
+    68→    short_rate_pct: float = 0.0
+    69→    long_interval_h: float = 8.0
+    70→    short_interval_h: float = 8.0
+    71→    last_accrual_ts: datetime | None = None
+    72→    long_settlements: int = 0
+    73→    short_settlements: int = 0
+    74→    accumulated_funding_pct: float = 0.0
+    75→    # cash-and-carry reverse leg borrow cost (converted to per-settlement period, accrued with settlements)
+    76→    borrow_per_settle_pct: float = 0.0
+    77→    borrow_paid_pct: float = 0.0
+    78→
+    79→
+    80→def _settlements_crossed(t0: datetime, t1: datetime, interval_h: float) -> int:
+    81→    """Number of settlement boundaries crossed between (t0, t1].
+    82→
+    83→    Boundaries are UTC epoch-aligned (e.g. 8h -> 00:00/08:00/16:00), consistent with real exchanges.
+    84→    """
+    85→    if interval_h <= 0 or t1 <= t0:
+    86→        return 0
+    87→    ih = interval_h * 3600.0
+    88→    return int(math.floor(t1.timestamp() / ih) - math.floor(t0.timestamp() / ih))
+    89→
+    90→
+    91→def _update_pair_rates(pair: OpenPair, row: dict[str, Any]) -> None:
+    92→    """Refresh position leg state with the latest snapshot's rate/interval."""
+    93→    pair.long_rate_pct = float(row.get("long_rate_pct", pair.long_rate_pct) or 0.0)
+    94→    pair.short_rate_pct = float(row.get("short_rate_pct", pair.short_rate_pct) or 0.0)
+    95→    pair.long_interval_h = float(
+    96→        row.get("long_interval_h", pair.long_interval_h) or 8.0
+    97→    )
+    98→    pair.short_interval_h = float(
+    99→        row.get("short_interval_h", pair.short_interval_h) or 8.0
+   100→    )
+   101→    pair.borrow_per_settle_pct = float(
+   102→        row.get("borrow_per_settle_pct", pair.borrow_per_settle_pct) or 0.0
+   103→    )
+   104→
+   105→
+   106→def _accrue_funding(pair: OpenPair, ts: datetime) -> None:
+   107→    """Accrue funding per leg's settlement period.
+   108→
+   109→    Long leg pays long_rate at each settlement (negative rate means receiving);
+   110→    Short leg receives short_rate at each settlement (negative rate means paying).
+   111→    """
+   112→    t0 = pair.last_accrual_ts or pair.open_ts
+   113→    n_long = _settlements_crossed(t0, ts, pair.long_interval_h)
+   114→    n_short = _settlements_crossed(t0, ts, pair.short_interval_h)
+   115→    if n_long or n_short:
+   116→        pair.accumulated_funding_pct += (
+   117→            n_short * pair.short_rate_pct - n_long * pair.long_rate_pct
+   118→        )
+   119→        pair.long_settlements += n_long
+   120→        pair.short_settlements += n_short
+   121→        # Borrow interest accrues with the perp leg's settlement period (cc_reverse's long leg)
+   122→        if pair.borrow_per_settle_pct > 0:
+   123→            pair.borrow_paid_pct += n_long * pair.borrow_per_settle_pct
+   124→    pair.last_accrual_ts = ts
+   125→
+   126→
+   127→@dataclass
+   128→class ClosedTrade:
+   129→    """A closed trade record."""
+   130→
+   131→    pair_id: str
+   132→    base: str
+   133→    direction: str
+   134→    open_ts: datetime
+   135→    close_ts: datetime
+   136→    holding_hours: float
+   137→    open_edge_pct: float
+   138→    close_edge_pct: float
+   139→    total_funding_pct: float
+   140→    total_fee_pct: float
+   141→    net_pnl_pct: float
+   142→    amount_usd: float
+   143→    close_reason: str
+   144→    win: bool
+   145→    long_settlements: int = 0
+   146→    short_settlements: int = 0
+   147→    borrow_paid_pct: float = 0.0
+   148→
+   149→
+   150→@dataclass
+   151→class BacktestResult:
+   152→    total_return_pct: float
+   153→    annual_return_pct: float
+   154→    max_drawdown_pct: float
+   155→    sharpe_ratio: float
+   156→    trade_count: int
+   157→    win_count: int
+   158→    win_rate_pct: float
+   159→    avg_holding_hours: float
+   160→    avg_pnl_per_trade_pct: float
+   161→    total_funding_collected_pct: float
+   162→    total_fees_paid_pct: float
+   163→    trades: list[dict[str, Any]] = field(default_factory=list)
+   164→    equity_curve: list[dict[str, Any]] = field(default_factory=list)
+   165→
+   166→    def to_dict(self) -> dict[str, Any]:
+   167→        return {
+   168→            "total_return_pct": round(self.total_return_pct, 4),
+   169→            "annual_return_pct": round(self.annual_return_pct, 2),
+   170→            "max_drawdown_pct": round(self.max_drawdown_pct, 4),
+   171→            "sharpe_ratio": round(self.sharpe_ratio, 2),
+   172→            "trade_count": self.trade_count,
+   173→            "win_count": self.win_count,
+   174→            "win_rate_pct": round(self.win_rate_pct, 1),
+   175→            "avg_holding_hours": round(self.avg_holding_hours, 1),
+   176→            "avg_pnl_per_trade_pct": round(self.avg_pnl_per_trade_pct, 4),
+   177→            "total_funding_collected_pct": round(self.total_funding_collected_pct, 4),
+   178→            "total_fees_paid_pct": round(self.total_fees_paid_pct, 4),
+   179→            "trades": self.trades[:50],
+   180→        }
+   181→
+   182→
+   183→def _parse_ts(value: Any) -> datetime | None:
+   184→    if not value:
+   185→        return None
+   186→    try:
+   187→        s = str(value).replace("Z", "+00:00")
+   188→        dt = datetime.fromisoformat(s)
+   189→        if dt.tzinfo is None:
+   190→            dt = dt.replace(tzinfo=timezone.utc)
+   191→        return dt.astimezone(timezone.utc)
+   192→    except ValueError:
+   193→        return None
+   194→
+   195→
+   196→def _opp_key(row: dict[str, Any]) -> str:
+   197→    return ":".join(
+   198→        [
+   199→            str(row.get("base", "")).upper(),
+   200→            str(row.get("direction", "")),
+   201→            str(row.get("long_venue", "")),
+   202→            str(row.get("short_venue", "")),
+   203→        ]
+   204→    )
+   205→
+   206→
+   207→_STRATEGY_OF_DIRECTION = {
+   208→    "forward": "pure",
+   209→    "reverse": "pure",
+   210→    "cc_forward": "cc",
+   211→    "cc_reverse": "cc",
+   212→}
+   213→
+   214→
+   215→def _iter_rows(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
+   216→    rows: list[dict[str, Any]] = []
+   217→    for direction in ("forward", "reverse"):
+   218→        for row in snapshot.get(direction, []) or []:
+   219→            item = dict(row)
+   220→            item["direction"] = item.get("direction") or direction
+   221→            rows.append(item)
+   222→    for row in snapshot.get("cc", []) or []:
+   223→        item = dict(row)
+   224→        item["direction"] = item.get("direction") or "cc_forward"
+   225→        rows.append(item)
+   226→    for row in snapshot.get("spreads", []) or []:
+   227→        item = dict(row)
+   228→        item["direction"] = item.get("direction") or "unknown"
+   229→        rows.append(item)
+   230→    return rows
+   231→
+   232→
+   233→def load_snapshots(jsonl_path: Path) -> list[dict[str, Any]]:
+   234→    """Load JSONL snapshots."""
+   235→    if not jsonl_path.exists():
+   236→        raise FileNotFoundError(f"JSONL not found: {jsonl_path}")
+   237→
+   238→    snapshots: list[dict[str, Any]] = []
+   239→    with jsonl_path.open(encoding="utf-8") as f:
+   240→        for line_no, line in enumerate(f, 1):
+   241→            line = line.strip()
+   242→            if not line:
+   243→                continue
+   244→            try:
+   245→                snap = json.loads(line)
+   246→            except json.JSONDecodeError as e:
+   247→                print(f"skip line {line_no}: {e}", file=sys.stderr)
+   248→                continue
+   249→            ts = _parse_ts(snap.get("timestamp"))
+   250→            if ts is None:
+   251→                continue
+   252→            snap["_ts"] = ts
+   253→            snapshots.append(snap)
+   254→    snapshots.sort(key=lambda x: x["_ts"])
+   255→    return snapshots
+   256→
+   257→
+   258→def run_backtest(
+   259→    snapshots: list[dict[str, Any]],
+   260→    *,
+   261→    initial_capital: float = 100000.0,
+   262→    trade_usd: float = 5000.0,
+   263→    max_concurrent_pairs: int = 3,
+   264→    min_spread_pct: float = 0.05,
+   265→    min_edge_pct: float = 0.01,
+   266→    exit_edge_pct: float = 0.01,
+   267→    max_holding_hours: float = 720.0,  # 30 days
+   268→    allow_mismatch: bool = False,
+   269→    # Basis risk: estimated one-time mark divergence cost at exit (%).
+   270→    # When mark prices are available in snapshots, the actual spread is used.
+   271→    # When mark_price=0 (historical mode), this value is used as a fixed cost.
+   272→    # Default 0.0 = disabled (backward compatible); set via API to enable.
+   273→    basis_cost_pct: float = 0.0,
+   274→    strategies: set[str] | None = None,
+   275→    verbose: bool = False,
+   276→) -> BacktestResult:
+   277→    """Replay historical snapshots, simulating funding rate strategy combinations.
+   278→
+   279→    strategies: allowed strategy set for opening, default {"pure"}.
+   280→      - "pure": cross-venue pure perp spread (forward/reverse rows)
+   281→      - "cc":   single-venue cash-and-carry (cc_forward/cc_reverse rows, synthesized in history mode)
+   282→    """
+   283→    if strategies is None:
+   284→        strategies = {"pure"}
+   285→    capital = initial_capital
+   286→    equity_curve: list[dict[str, Any]] = []
+   287→    open_pairs: dict[str, OpenPair] = {}
+   288→    closed_trades: list[ClosedTrade] = []
+   289→    peak_equity = capital
+   290→    max_drawdown = 0.0
+   291→
+   292→    # Track per-snapshot PnL for Sharpe
+   293→    daily_returns: list[float] = []
+   294→    prev_date: str | None = None
+   295→    day_start_equity = capital
+   296→
+   297→    FEE_RATES = {
+   298→        "bitget": 0.06,
+   299→        "binance": 0.05,
+   300→        "okx": 0.05,
+   301→        "bybit": 0.055,
+   302→        "hyperliquid": 0.035,
+   303→        "dydx": 0.05,
+   304→        "lighter": 0.035,
+   305→        "aster": 0.05,
+   306→        "edgex": 0.05,
+   307→    }
+   308→
+   309→    for snap_idx, snap in enumerate(snapshots):
+   310→        ts: datetime = snap["_ts"]
+   311→        current_date = ts.strftime("%Y-%m-%d")
+   312→        rows = _iter_rows(snap)
+   313→
+   314→        # Unfiltered lookup (for exit decisions / rate refresh, not affected by entry thresholds)
+   315→        all_by_key: dict[str, dict[str, Any]] = {_opp_key(r): r for r in rows}
+   316→
+   317→        # Entry candidates (filtered by entry thresholds; mismatch goes through planner's adjusted edge)
+   318→        current_spreads: dict[str, dict[str, Any]] = {}
+   319→        for row in rows:
+   320→            strat = _STRATEGY_OF_DIRECTION.get(str(row.get("direction", "")), "pure")
+   321→            if strat not in strategies:
+   322→                continue
+   323→            edge = float(row.get("net_edge_pct", 0))
+   324→            if row.get("settle_mismatch"):
+   325→                if not allow_mismatch:
+   326→                    continue
+   327→                analysis = analyze_settle_mismatch(
+   328→                    base=str(row.get("base", "")),
+   329→                    long_venue=str(row.get("long_venue", "")),
+   330→                    short_venue=str(row.get("short_venue", "")),
+   331→                    long_rate_pct=float(row.get("long_rate_pct", 0) or 0),
+   332→                    short_rate_pct=float(row.get("short_rate_pct", 0) or 0),
+   333→                    long_interval_h=float(row.get("long_interval_h", 8) or 8),
+   334→                    short_interval_h=float(row.get("short_interval_h", 8) or 8),
+   335→                    total_fee_pct=float(row.get("fee_pct", 0.11) or 0.11),
+   336→                    net_edge_pct=float(row.get("net_edge_pct"))
+   337→                    if row.get("net_edge_pct") is not None
+   338→                    else None,
+   339→                    long_leg_info=_leg_info_from_row(row, "long"),
+   340→                    short_leg_info=_leg_info_from_row(row, "short"),
+   341→                )
+   342→                if not analysis.viable:
+   343→                    continue
+   344→                edge = analysis.adjusted_net_edge_pct
+   345→                row = dict(row)
+   346→                row["adjusted_net_edge_pct"] = edge
+   347→            if edge < min_edge_pct:
+   348→                continue
+   349→            spread = float(row.get("spread_pct", 0))
+   350→            if spread < min_spread_pct:
+   351→                continue
+   352→            current_spreads[_opp_key(row)] = row
+   353→
+   354→        # 1) Refresh rates + accrue funding, then check exits
+   355→        to_close: list[str] = []
+   356→        for pair_id, pair in list(open_pairs.items()):
+   357→            lookup_key = _opp_key(
+   358→                {
+   359→                    "base": pair.base,
+   360→                    "direction": pair.direction,
+   361→                    "long_venue": pair.long_venue,
+   362→                    "short_venue": pair.short_venue,
+   363→                }
+   364→            )
+   365→            current_row = all_by_key.get(lookup_key)
+   366→
+   367→            # Refresh with latest rates, then accrue settlements crossed per leg's settlement period
+   368→            if current_row:
+   369→                _update_pair_rates(pair, current_row)
+   370→            _accrue_funding(pair, ts)
+   371→
+   372→            should_close = False
+   373→            close_reason = ""
+   374→            current_edge = -999.0
+   375→
+   376→            if current_row is None:
+   377→                # Pair disappeared from scan results (pair delisted / rate unavailable)
+   378→                should_close = True
+   379→                close_reason = "spread_disappeared"
+   380→            else:
+   381→                current_edge = float(current_row.get("net_edge_pct", 0))
+   382→                current_spread_val = float(current_row.get("spread_pct", 0))
+   383→                if current_edge <= exit_edge_pct:
+   384→                    should_close = True
+   385→                    close_reason = f"edge_collapse: {current_edge:.4f}%"
+   386→                if current_spread_val < 0:
+   387→                    should_close = True
+   388→                    close_reason = f"spread_negative: {current_spread_val:.4f}%"
+   389→
+   390→            # Max holding time
+   391→            hours_held = (ts - pair.open_ts).total_seconds() / 3600.0
+   392→            if hours_held >= max_holding_hours:
+   393→                should_close = True
+   394→                close_reason = (
+   395→                    f"max_holding: {hours_held:.0f}h >= {max_holding_hours:.0f}h"
+   396→                )
+   397→
+   398→            if should_close:
+   399→                to_close.append(pair_id)
+   400→
+   401→                # Basis/mark risk: model the cross-venue mark divergence cost at exit.
+   402→                # When snapshots have real mark_spread_pct (> 0), use the actual change.
+   403→                # When mark data is absent (historical mode, mark_spread=0), use the
+   404→                # configured basis_cost_pct as a fixed estimated cost.
+   405→                exit_mark_spread = (
+   406→                    float(current_row.get("mark_spread_pct", 0) or 0)
+   407→                    if current_row
+   408→                    else 0.0
+   409→                )
+   410→                if exit_mark_spread > 0 and pair.open_mark_spread_pct > 0:
+   411→                    # Both have real mark data — cost is the change in spread
+   412→                    basis_cost = abs(exit_mark_spread - pair.open_mark_spread_pct)
+   413→                else:
+   414→                    # No mark data available — use estimated basis cost
+   415→                    basis_cost = basis_cost_pct
+   416→
+   417→                total_fee = pair.open_fee_pct * 2  # open + close
+   418→                net_pnl = (
+   419→                    pair.accumulated_funding_pct
+   420→                    - pair.borrow_paid_pct
+   421→                    - total_fee
+   422→                    - basis_cost
+   423→                )
+   424→                pnl_usd = pair.amount_usd * net_pnl / 100.0
+   425→                # Return margin locked at open + settlement PnL
+   426→                capital += pair.amount_usd + pnl_usd
+   427→
+   428→                closed_trades.append(
+   429→                    ClosedTrade(
+   430→                        pair_id=pair_id,
+   431→                        base=pair.base,
+   432→                        direction=pair.direction,
+   433→                        open_ts=pair.open_ts,
+   434→                        close_ts=ts,
+   435→                        holding_hours=hours_held,
+   436→                        open_edge_pct=pair.open_edge_pct,
+   437→                        close_edge_pct=current_edge,
+   438→                        total_funding_pct=round(pair.accumulated_funding_pct, 6),
+   439→                        total_fee_pct=round(total_fee, 4),
+   440→                        net_pnl_pct=round(net_pnl, 6),
+   441→                        amount_usd=pair.amount_usd,
+   442→                        close_reason=close_reason,
+   443→                        win=net_pnl > 0,
+   444→                        long_settlements=pair.long_settlements,
+   445→                        short_settlements=pair.short_settlements,
+   446→                        borrow_paid_pct=round(pair.borrow_paid_pct, 6),
+   447→                    )
+   448→                )
+   449→
+   450→        for pid in to_close:
+   451→            del open_pairs[pid]
+   452→
+   453→        # 2) Open new pairs
+   454→        available_slots = max(0, max_concurrent_pairs - len(open_pairs))
+   455→        active_bases = {p.base for p in open_pairs.values()}
+   456→
+   457→        candidates = sorted(
+   458→            current_spreads.values(),
+   459→            key=lambda x: (
+   460→                -float(x.get("adjusted_net_edge_pct", x.get("net_edge_pct", 0)) or 0)
+   461→            ),
+   462→        )
+   463→
+   464→        opened = 0
+   465→        for row in candidates:
+   466→            if opened >= available_slots:
+   467→                break
+   468→            base = str(row.get("base", "")).upper()
+   469→            if base in active_bases:
+   470→                continue
+   471→
+   472→            # Capital check
+   473→            if capital < trade_usd:
+   474→                break
+   475→
+   476→            long_venue = str(row.get("long_venue", ""))
+   477→            short_venue = str(row.get("short_venue", ""))
+   478→            pair_id = _opp_key(row)
+   479→
+   480→            # Row carries fee_pct (single-side two-leg total) with priority -- cc rows include spot fee,
+   481→            # perp fee tables can't look up leg names like "venue:spot"
+   482→            open_fee = float(row.get("fee_pct", 0) or 0)
+   483→            if open_fee <= 0:
+   484→                open_fee = FEE_RATES.get(long_venue, 0.06) + FEE_RATES.get(
+   485→                    short_venue, 0.06
+   486→                )
+   487→
+   488→            pair = OpenPair(
+   489→                pair_id=pair_id,
+   490→                base=base,
+   491→                long_venue=long_venue,
+   492→                short_venue=short_venue,
+   493→                direction=str(row.get("direction", "forward")),
+   494→                amount_usd=trade_usd,
+   495→                open_edge_pct=float(
+   496→                    row.get("adjusted_net_edge_pct", row.get("net_edge_pct", 0)) or 0
+   497→                ),
+   498→                open_spread_pct=float(row.get("spread_pct", 0)),
+   499→                open_mark_spread_pct=float(row.get("mark_spread_pct", 0) or 0),
+   500→                open_ts=ts,
+   501→                open_fee_pct=open_fee,
+   502→                last_accrual_ts=ts,
+   503→            )
+   504→            _update_pair_rates(pair, row)
+   505→            open_pairs[pair_id] = pair
+   506→
+   507→            capital -= trade_usd  # margin locked
+   508→            active_bases.add(base)
+   509→            opened += 1
+   510→            # Funding accrues at the next settlement boundary, not at open time (consistent with real settlement)
+   511→
+   512→        # 3) Track equity
+   513→        # Release margin back + unrealized funding for open pairs
+   514→        unrealized_equity = capital
+   515→        for pair in open_pairs.values():
+   516→            unrealized_equity += pair.amount_usd  # margin back
+   517→            unrealized_equity += pair.amount_usd * pair.accumulated_funding_pct / 100.0
+   518→
+   519→        equity_curve.append(
+   520→            {
+   521→                "ts": ts.isoformat(),
+   522→                "equity": round(unrealized_equity, 2),
+   523→                "open_pairs": len(open_pairs),
+   524→                "capital_free": round(capital, 2),
+   525→            }
+   526→        )
+   527→
+   528→        peak_equity = max(peak_equity, unrealized_equity)
+   529→        drawdown = (peak_equity - unrealized_equity) / peak_equity * 100.0
+   530→        max_drawdown = max(max_drawdown, drawdown)
+   531→
+   532→        # Track daily returns for Sharpe
+   533→        if current_date != prev_date:
+   534→            if prev_date is not None and day_start_equity > 0:
+   535→                daily_ret = (unrealized_equity - day_start_equity) / day_start_equity
+   536→                daily_returns.append(daily_ret)
+   537→            day_start_equity = unrealized_equity
+   538→            prev_date = current_date
+   539→
+   540→    # Close remaining open pairs at end
+   541→    final_equity = capital
+   542→    for pair in open_pairs.values():
+   543→        total_fee = pair.open_fee_pct * 2
+   544→        # Apply basis cost at end-of-backtest forced close too
+   545→        basis_cost = (
+   546→            basis_cost_pct
+   547→            if pair.open_mark_spread_pct == 0
+   548→            else pair.open_mark_spread_pct
+   549→        )
+   550→        net_pnl = (
+   551→            pair.accumulated_funding_pct - pair.borrow_paid_pct - total_fee - basis_cost
+   552→        )
+   553→        pnl_usd = pair.amount_usd * net_pnl / 100.0
+   554→        final_equity += pair.amount_usd + pnl_usd
+   555→
+   556→        closed_trades.append(
+   557→            ClosedTrade(
+   558→                pair_id=pair.pair_id,
+   559→                base=pair.base,
+   560→                direction=pair.direction,
+   561→                open_ts=pair.open_ts,
+   562→                close_ts=snapshots[-1]["_ts"] if snapshots else pair.open_ts,
+   563→                holding_hours=(snapshots[-1]["_ts"] - pair.open_ts).total_seconds()
+   564→                / 3600.0
+   565→                if snapshots
+   566→                else 0,
+   567→                open_edge_pct=pair.open_edge_pct,
+   568→                close_edge_pct=-999,
+   569→                total_funding_pct=round(pair.accumulated_funding_pct, 6),
+   570→                total_fee_pct=round(total_fee, 4),
+   571→                net_pnl_pct=round(net_pnl, 6),
+   572→                amount_usd=pair.amount_usd,
+   573→                close_reason="backtest_end",
+   574→                win=net_pnl > 0,
+   575→                long_settlements=pair.long_settlements,
+   576→                short_settlements=pair.short_settlements,
+   577→                borrow_paid_pct=round(pair.borrow_paid_pct, 6),
+   578→            )
+   579→        )
+   580→
+   581→    # Calculate stats
+   582→    total_return = (final_equity - initial_capital) / initial_capital * 100.0
+   583→    total_hours = 0.0
+   584→    if snapshots:
+   585→        total_hours = (
+   586→            snapshots[-1]["_ts"] - snapshots[0]["_ts"]
+   587→        ).total_seconds() / 3600.0
+   588→    annual_return = (total_return / total_hours * 8760.0) if total_hours > 0 else 0.0
+   589→
+   590→    wins = sum(1 for t in closed_trades if t.win)
+   591→    avg_holding = (
+   592→        sum(t.holding_hours for t in closed_trades) / len(closed_trades)
+   593→        if closed_trades
+   594→        else 0.0
+   595→    )
+   596→    avg_pnl = (
+   597→        sum(t.net_pnl_pct for t in closed_trades) / len(closed_trades)
+   598→        if closed_trades
+   599→        else 0.0
+   600→    )
+   601→    total_funding = sum(t.total_funding_pct for t in closed_trades)
+   602→    total_fees = sum(t.total_fee_pct for t in closed_trades)
+   603→
+   604→    # Sharpe ratio (annualized, using daily returns)
+   605→    sharpe = 0.0
+   606→    if len(daily_returns) > 1:
+   607→        mean_ret = sum(daily_returns) / len(daily_returns)
+   608→        variance = sum((r - mean_ret) ** 2 for r in daily_returns) / (
+   609→            len(daily_returns) - 1
+   610→        )
+   611→        std_dev = math.sqrt(variance) if variance > 0 else 0.0
+   612→        if std_dev > 0:
+   613→            sharpe = (mean_ret / std_dev) * math.sqrt(365.0)
+   614→
+   615→    return BacktestResult(
+   616→        total_return_pct=round(total_return, 4),
+   617→        annual_return_pct=round(annual_return, 2),
+   618→        max_drawdown_pct=round(max_drawdown, 4),
+   619→        sharpe_ratio=round(sharpe, 2),
+   620→        trade_count=len(closed_trades),
+   621→        win_count=wins,
+   622→        win_rate_pct=round(wins / len(closed_trades) * 100.0, 1)
+   623→        if closed_trades
+   624→        else 0.0,
+   625→        avg_holding_hours=round(avg_holding, 1),
+   626→        avg_pnl_per_trade_pct=round(avg_pnl, 4),
+   627→        total_funding_collected_pct=round(total_funding, 4),
+   628→        total_fees_paid_pct=round(total_fees, 4),
+   629→        trades=[
+   630→            {
+   631→                "pair_id": t.pair_id,
+   632→                "base": t.base,
+   633→                "direction": t.direction,
+   634→                "open_ts": t.open_ts.isoformat(),
+   635→                "close_ts": t.close_ts.isoformat(),
+   636→                "holding_hours": round(t.holding_hours, 1),
+   637→                "net_pnl_pct": t.net_pnl_pct,
+   638→                "close_reason": t.close_reason,
+   639→                "win": t.win,
+   640→                "long_settlements": t.long_settlements,
+   641→                "short_settlements": t.short_settlements,
+   642→                "borrow_paid_pct": t.borrow_paid_pct,
+   643→            }
+   644→            for t in closed_trades
+   645→        ],
+   646→        equity_curve=equity_curve,
+   647→    )
+   648→
+   649→
+   650→def print_result(result: BacktestResult) -> None:
+   651→    print("\n" + "=" * 60)
+   652→    print("PURE FUTURES SPREAD — BACKTEST RESULTS")
+   653→    print("=" * 60)
+   654→    print(f"  Total Return:          {result.total_return_pct:>10.2f}%")
+   655→    print(f"  Annual Return:         {result.annual_return_pct:>10.2f}%")
+   656→    print(f"  Max Drawdown:          {result.max_drawdown_pct:>10.2f}%")
+   657→    print(f"  Sharpe Ratio:          {result.sharpe_ratio:>10.2f}")
+   658→    print(f"  Trades:                {result.trade_count:>10d}")
+   659→    print(f"  Win Rate:              {result.win_rate_pct:>9.1f}%")
+   660→    print(f"  Avg Holding:           {result.avg_holding_hours:>9.1f}h")
+   661→    print(f"  Avg PnL per Trade:     {result.avg_pnl_per_trade_pct:>9.4f}%")
+   662→    print(f"  Total Funding:         {result.total_funding_collected_pct:>9.4f}%")
+   663→    print(f"  Total Fees:            {result.total_fees_paid_pct:>9.4f}%")
+   664→    print("=" * 60)
+   665→
+   666→    if result.trades:
+   667→        print(f"\n  Recent trades ({min(10, len(result.trades))}):")
+   668→        print(
+   669→            f"  {'base':<8s} {'dir':<8s} {'hold_h':>7s} "
+   670→            f"{'pnl':>8s} {'reason':<20s} {'win':>4s}"
+   671→        )
+   672→        print("  " + "-" * 60)
+   673→        for t in result.trades[:10]:
+   674→            print(
+   675→                f"  {t['base']:<8s} {t['direction']:<8s} {t['holding_hours']:7.0f} "
+   676→                f"{t['net_pnl_pct']:+7.4f}% {t['close_reason']:<20s} "
+   677→                f"{'W' if t['win'] else 'L':>4s}"
+   678→            )
+   679→
+   680→
+   681→def main() -> int:
+   682→    parser = argparse.ArgumentParser(
+   683→        description="Pure Futures Spread backtest from scanner JSONL"
+   684→    )
+   685→    parser.add_argument(
+   686→        "--jsonl-file",
+   687→        default="data/pure_futures_spreads.jsonl",
+   688→        help="Scanner JSONL file",
+   689→    )
+   690→    parser.add_argument(
+   691→        "--history-bases",
+   692→        default="",
+   693→        help="Comma-separated base list (e.g. BTC,ETH,SOL); when non-empty, fetches exchange historical funding API directly, ignoring --jsonl-file",
+   694→    )
+   695→    parser.add_argument(
+   696→        "--history-days",
+   697→        type=int,
+   698→        default=30,
+   699→        help="Historical lookback days (default 30)",
+   700→    )
+   701→    parser.add_argument(
+   702→        "--venues",
+   703→        default="binance,bitget,bybit,okx",
+   704→        help="Exchange list for history mode",
+   705→    )
+   706→    parser.add_argument(
+   707→        "--refresh-cache",
+   708→        action="store_true",
+   709→        help="Ignore 6h disk cache and force re-fetch",
+   710→    )
+   711→    parser.add_argument(
+   712→        "--capital", type=float, default=100000.0, help="Initial capital USD"
+   713→    )
+   714→    parser.add_argument("--trade-usd", type=float, default=5000.0, help="USD per pair")
+   715→    parser.add_argument("--max-pairs", type=int, default=3, help="Max concurrent pairs")
+   716→    parser.add_argument("--min-spread", type=float, default=0.05, help="Min spread %%")
+   717→    parser.add_argument("--min-edge", type=float, default=0.01, help="Min net edge %%")
+   718→    parser.add_argument(
+   719→        "--exit-edge", type=float, default=0.01, help="Exit when edge ≤ this %%"
+   720→    )
+   721→    parser.add_argument(
+   722→        "--max-holding-hours", type=float, default=720.0, help="Max holding time"
+   723→    )
+   724→    parser.add_argument(
+   725→        "--allow-mismatch", action="store_true", help="Allow settle mismatch pairs"
+   726→    )
+   727→    parser.add_argument(
+   728→        "--strategies",
+   729→        default="pure",
+   730→        help="Comma-separated strategy set: pure (cross-venue pure perps) / cc (single-venue spot+perp); e.g. pure,cc",
+   731→    )
+   732→    parser.add_argument(
+   733→        "--cc-borrow-apr",
+   734→        type=float,
+   735→        default=15.0,
+   736→        help="cc_reverse borrow APR assumption %% (no public historical borrow data, default 15)",
+   737→    )
+   738→    parser.add_argument(
+   739→        "--cc-check-caps",
+   740→        action="store_true",
+   741→        help="Probe real-time spot/borrow status to filter cc rows (uses current state as proxy for historical, closer to executable returns)",
+   742→    )
+   743→    parser.add_argument("--verbose", "-V", action="store_true")
+   744→    parser.add_argument("--json", action="store_true", help="JSON output")
+   745→    args = parser.parse_args()
+   746→
+   747→    if args.history_bases.strip():
+   748→        from backtest.funding_history_source import fetch_history_snapshots
+   749→
+   750→        bases = [b.strip().upper() for b in args.history_bases.split(",") if b.strip()]
+   751→        venues = [v.strip().lower() for v in args.venues.split(",") if v.strip()]
+   752→        print(
+   753→            f"Fetching {args.history_days}d funding history: "
+   754→            f"{len(venues)} venues × {len(bases)} bases...",
+   755→            file=sys.stderr,
+   756→        )
+   757→        snapshots = fetch_history_snapshots(
+   758→            venues,
+   759→            bases,
+   760→            args.history_days,
+   761→            refresh=args.refresh_cache,
+   762→            borrow_apr_pct=args.cc_borrow_apr,
+   763→            check_cc_capability=args.cc_check_caps,
+   764→        )
+   765→    else:
+   766→        jsonl_path = Path(args.jsonl_file)
+   767→        if not jsonl_path.is_absolute():
+   768→            jsonl_path = ROOT / jsonl_path
+   769→
+   770→        print(f"Loading snapshots from {jsonl_path}...", file=sys.stderr)
+   771→        try:
+   772→            snapshots = load_snapshots(jsonl_path)
+   773→        except FileNotFoundError as e:
+   774→            print(f"Error: {e}", file=sys.stderr)
+   775→            return 1
+   776→
+   777→    if not snapshots:
+   778→        print("No snapshots found.", file=sys.stderr)
+   779→        return 1
+   780→
+   781→    first_ts = snapshots[0]["_ts"].isoformat()
+   782→    last_ts = snapshots[-1]["_ts"].isoformat()
+   783→    total_hours = (snapshots[-1]["_ts"] - snapshots[0]["_ts"]).total_seconds() / 3600.0
+   784→    print(
+   785→        f"Loaded {len(snapshots)} snapshots ({total_hours:.0f}h, "
+   786→        f"{total_hours / 24:.1f} days): {first_ts} → {last_ts}",
+   787→        file=sys.stderr,
+   788→    )
+   789→
+   790→    result = run_backtest(
+   791→        snapshots,
+   792→        initial_capital=args.capital,
+   793→        trade_usd=args.trade_usd,
+   794→        max_concurrent_pairs=args.max_pairs,
+   795→        min_spread_pct=args.min_spread,
+   796→        min_edge_pct=args.min_edge,
+   797→        exit_edge_pct=args.exit_edge,
+   798→        max_holding_hours=args.max_holding_hours,
+   799→        allow_mismatch=args.allow_mismatch,
+   800→        strategies={s.strip().lower() for s in args.strategies.split(",") if s.strip()},
+   801→        verbose=args.verbose,
+   802→    )
+   803→
+   804→    if args.json:
+   805→        print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+   806→    else:
+   807→        print_result(result)
+   808→
+   809→    return 0
+   810→
+   811→
+   812→if __name__ == "__main__":
+   813→    raise SystemExit(main())
+   814→

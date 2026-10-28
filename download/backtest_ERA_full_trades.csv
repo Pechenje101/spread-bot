@@ -1,0 +1,8 @@
+mode,N_per_leg,n,direction,t_in_MSK,t_out_MSK,dur_min,spread_in_pct,spread_out_pct,exec_entry_spread_pct,exec_exit_spread_pct,gross_raw_usd,slippage_usd,fees_usd,funding_usd,net_usd,mae_spread_pp,forced
+A,1000,1,long_aster_short_bybit,28.10 00:38,28.10 00:50,12,-0.917,-0.171,0.701,0.412,7.52,-4.64,1.9,0.0,0.98,0.0,no
+A,1000,2,long_aster_short_bybit,28.10 04:54,28.10 05:33,39,-0.735,-0.038,0.517,0.278,6.86,-4.53,1.9,0.0,0.43,0.153,no
+A,1000,3,long_aster_short_bybit,28.10 06:53,28.10 10:39,226,-1.599,-0.097,1.399,0.337,16.29,-4.98,1.9,0.83,10.24,0.404,no
+A,1000,4,long_aster_short_bybit,28.10 11:25,28.10 11:36,11,-0.745,-0.178,0.526,0.419,5.67,-4.61,1.9,0.0,-0.84,0.288,no
+A,1000,5,long_aster_short_bybit,28.10 11:38,28.10 12:34,56,-0.774,-0.13,0.556,0.371,6.51,-4.66,1.9,0.0,-0.05,0.474,no
+A,1000,6,long_aster_short_bybit,28.10 13:55,28.10 14:07,12,-0.757,-0.192,0.539,0.433,5.7,-4.64,1.9,0.0,-0.84,0.132,no
+B,1000,1,long_aster_short_bybit,28.10 06:53,28.10 12:43,350,-1.599,0.083,1.399,0.157,18.51,-5.06,1.9,0.83,12.38,0.404,no
