@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <link href="https://fonts.googleapis.com/css2?family=Playfair+Display:wght@400;700;900&family=Inter:wght@300;400;500;600&display=swap" rel="stylesheet">
+  <style>
+    @page { size: 794px 1123px; margin: 0; }
+    :root {
+      --c-bg: #0a1628;
+      --c-accent: #4da8da;
+      --c-text: #e8f0f8;
+      --c-muted: #7a9bb8;
+      --c-glow: #2d7ab3;
+    }
+    html, body {
+      margin: 0; padding: 0;
+      width: 794px; height: 1123px;
+      background: var(--c-bg);
+      color: var(--c-text);
+      font-family: 'Inter', 'DejaVu Sans', sans-serif;
+    }
+    @media screen {
+      html { height: auto; display: flex; justify-content: center; min-height: 100vh; background: var(--c-bg); }
+      body { transform-origin: top center; scale: min(1, calc(100vw / 794), calc(100vh / 1123)); margin: 0 auto; box-shadow: 0 0 60px rgba(0,0,0,0.4); }
+    }
+    .cover { width: 794px; height: 1123px; position: relative; border: none; outline: none; box-shadow: none; }
+
+    /* Layer 1: background glow (clipped) */
+    .bg-layer { position: absolute; inset: 0; overflow: hidden; z-index: 1; }
+    .glow-a {
+      position: absolute; left: 0; top: 0; width: 100%; height: 100%;
+      background: radial-gradient(circle 420px at 18% 12%, rgba(45,122,179,0.10), rgba(45,122,179,0) 70%);
+    }
+    .glow-b {
+      position: absolute; left: 0; top: 0; width: 100%; height: 100%;
+      background: radial-gradient(circle 480px at 85% 88%, rgba(45,122,179,0.08), rgba(45,122,179,0) 70%);
+    }
+
+    /* Layer 2: luminous frame */
+    .frame {
+      position: absolute; z-index: 2;
+      left: 60px; right: 60px; top: 80px; bottom: 80px;
+      border: 2px solid var(--c-accent);
+      pointer-events: none;
+    }
+
+    /* Layer 3: content */
+    .content { position: absolute; inset: 0; z-index: 3; }
+    .kicker {
+      position: absolute; left: 110px; top: 135px;
+      font-size: 11pt; font-weight: 300; letter-spacing: 5px;
+      text-transform: uppercase; color: var(--c-accent);
+      max-width: 560px;
+    }
+    .hero {
+      position: absolute; left: 110px; top: 226px;
+      font-family: 'Playfair Display', 'DejaVu Serif', serif;
+      font-size: 50pt; font-weight: 900; line-height: 1.15;
+      color: var(--c-text);
+      text-shadow: 0 0 24px rgba(77,168,218,0.25);
+      max-width: 580px;
+    }
+    .summary {
+      position: absolute; left: 110px; top: 505px;
+      font-size: 15pt; font-weight: 400; line-height: 1.7;
+      color: var(--c-muted);
+      max-width: 520px;
+    }
+    .org {
+      position: absolute; left: 110px; top: 730px;
+      font-size: 18pt; font-weight: 500; color: var(--c-text);
+    }
+    .org-sub {
+      position: absolute; left: 110px; top: 772px;
+      font-size: 11pt; font-weight: 300; color: var(--c-muted);
+      letter-spacing: 0.5px;
+    }
+    .kpis {
+      position: absolute; left: 110px; top: 880px;
+      display: flex; flex-wrap: wrap; gap: 40px;
+      max-width: 560px;
+    }
+    .kpi { min-width: 110px; max-width: 100%; }
+    .kpi .v {
+      font-family: 'Playfair Display', 'DejaVu Serif', serif;
+      font-size: 22pt; font-weight: 700; color: var(--c-accent); line-height: 1.1;
+    }
+    .kpi .l {
+      font-size: 8.5pt; font-weight: 300; color: var(--c-muted);
+      letter-spacing: 1px; text-transform: uppercase; margin-top: 6px;
+    }
+    .date {
+      position: absolute; left: 110px; bottom: 150px;
+      font-size: 10pt; font-weight: 300; color: var(--c-muted);
+      letter-spacing: 3px; text-transform: uppercase;
+    }
+  </style>
+</head>
+<body>
+  <div class="cover">
+    <div class="bg-layer">
+      <div class="glow-a"></div>
+      <div class="glow-b"></div>
+    </div>
+    <div class="frame"></div>
+    <div class="content">
+      <div class="kicker">Бэктест · Межбиржевой спред-арбитраж</div>
+      <div class="hero">DOODUSDT<br>AsterDex ↔ Bybit</div>
+      <div class="summary">
+        Суточный бэктест конвергенционной стратегии на минутных данных:
+        вход при расхождении цен 0.5%, выход при схождении до 0.2%,
+        по 1000 USDT на ногу, taker-исполнение, без учёта фандинга.
+      </div>
+      <div class="org">Z.ai · Аналитика трейдинга</div>
+      <div class="org-sub">Стратегия: перпетуал против перпетуала на двух биржах (convergence trade)</div>
+      <div class="kpis">
+        <div class="kpi"><div class="v">116</div><div class="l">сделок за 24ч</div></div>
+        <div class="kpi"><div class="v">+$506</div><div class="l">чистый результат</div></div>
+        <div class="kpi"><div class="v">100%</div><div class="l">прибыльных</div></div>
+      </div>
+      <div class="date">28 октября 2026 · данные: Bybit API / AsterDex API</div>
+    </div>
+  </div>
+</body>
+</html>
