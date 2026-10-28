@@ -31,6 +31,9 @@ model BotSettings {
   // аварийные выходы: 0 = выключено (как в CLI-боте)
   stopLossWidenPct  Float @default(0.0)
   maxHoldMinutes    Int   @default(0)
+  // кулдаун ре-входа после аварийного закрытия (stoploss/maxhold), сек;
+  // паритет с reentryCooldownSec в конфиге CLI-бота
+  reentryCooldownSec Int  @default(300)
   // авто-исполнение сигналов в demo
   autoTrade      Boolean  @default(true)
   // виртуальный демо-баланс (применяется при первом старте; сброс через /api/reset)

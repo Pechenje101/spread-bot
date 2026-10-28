@@ -262,6 +262,13 @@ export function SettingsPanel({
             {numField("Стоп-лосс (шире входа)", "stopLossWidenPct", "0.1", "0 = выкл.", "%")}
             {numField("Макс. удержание", "maxHoldMinutes", "10", "0 = без лимита", "мин")}
           </div>
+          {numField(
+            "Кулдаун ре-входа",
+            "reentryCooldownSec",
+            "30",
+            "Пауза перед повторным входом после стоп-лосса/лимита удержания; 0 = выкл.",
+            "с"
+          )}
           <div className="flex items-center justify-between rounded-md border border-border px-3 py-2">
             <div>
               <p className="text-xs font-medium">Авто-торговля (demo)</p>

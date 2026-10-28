@@ -79,6 +79,7 @@ export interface TerminalSettings {
   fundingBufferPct: number;
   stopLossWidenPct: number;
   maxHoldMinutes: number;
+  reentryCooldownSec: number;
   autoTrade: boolean;
   demoStartingBalanceUsdt: number;
 }

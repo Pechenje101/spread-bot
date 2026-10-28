@@ -67,6 +67,7 @@ export function serializeSettings(s: BotSettings) {
     fundingBufferPct: r6(s.fundingBufferPct),
     stopLossWidenPct: r6(s.stopLossWidenPct),
     maxHoldMinutes: s.maxHoldMinutes,
+    reentryCooldownSec: s.reentryCooldownSec,
     autoTrade: s.autoTrade,
     demoStartingBalanceUsdt: r6(s.demoStartingBalanceUsdt),
   };
@@ -86,6 +87,7 @@ export interface UpdateSettingsInput {
   fundingBufferPct?: number;
   stopLossWidenPct?: number;
   maxHoldMinutes?: number;
+  reentryCooldownSec?: number;
   autoTrade?: boolean;
   demoStartingBalanceUsdt?: number;
 }
@@ -119,6 +121,8 @@ export async function updateSettings(patch: UpdateSettingsInput): Promise<BotSet
     data.stopLossWidenPct = clampPos(patch.stopLossWidenPct, 20);
   if (typeof patch.maxHoldMinutes === "number")
     data.maxHoldMinutes = Math.round(clampPos(patch.maxHoldMinutes, 60 * 24 * 30));
+  if (typeof patch.reentryCooldownSec === "number")
+    data.reentryCooldownSec = Math.round(clampPos(patch.reentryCooldownSec, 60 * 60 * 24 * 7));
   if (typeof patch.autoTrade === "boolean") data.autoTrade = patch.autoTrade;
   if (typeof patch.demoStartingBalanceUsdt === "number")
     data.demoStartingBalanceUsdt = Math.min(Math.max(patch.demoStartingBalanceUsdt, 10), 100_000_000);
@@ -428,6 +432,7 @@ export interface TickResult {
     fundingBufferPct: number;
     stopLossWidenPct: number;
     maxHoldMinutes: number;
+    reentryCooldownSec: number;
     autoTrade: boolean;
     demoStartingBalanceUsdt: number;
   };
@@ -559,23 +564,45 @@ export async function tick(activeSymbol?: string): Promise<TickResult> {
       }
     }
 
-    // auto-open in demo mode
+    // auto-open in demo mode (с кулдауном ре-входа после аварийного закрытия:
+    // паритет с reentryCooldownSec в CLI-раннере — stateless, из ledger)
     const stillOpen = await db.position.findFirst({
       where: { mode: "demo", status: "open", symbol: base },
     });
     if (s.mode === "demo" && s.autoTrade && !stillOpen && snap.entry) {
-      const res = await openPosition(base);
-      if (res.ok) {
-        snap.action = `Открыто по сигналу: net_edge ${sig.netEdgePct.toFixed(3)}% ≥ порога ${s.entryThresholdPct}%`;
-        actions.push(`${base}: ${snap.action}`);
-      } else if (res.reason) {
-        snap.action = `Сигнал есть, но открытие отклонено: ${res.reason}`;
+      let cooldownLeftSec = 0;
+      if (s.reentryCooldownSec > 0) {
+        const lastEmergency = await db.position.findFirst({
+          where: {
+            mode: "demo",
+            status: "closed",
+            symbol: base,
+            closeReason: { in: ["stoploss", "maxhold"] },
+          },
+          orderBy: { closedAt: "desc" },
+          select: { closedAt: true },
+        });
+        if (lastEmergency?.closedAt) {
+          const elapsed = (Date.now() - lastEmergency.closedAt.getTime()) / 1000;
+          cooldownLeftSec = Math.max(0, Math.round(s.reentryCooldownSec - elapsed));
+        }
+      }
+      if (cooldownLeftSec > 0) {
+        snap.action = `Сигнал есть, но ре-вход заблокирован кулдауном после аварийного закрытия — ещё ${cooldownLeftSec} с`;
+      } else {
+        const res = await openPosition(base);
+        if (res.ok) {
+          snap.action = `Открыто по сигналу: net_edge ${sig.netEdgePct.toFixed(3)}% ≥ порога ${s.entryThresholdPct}%`;
+          actions.push(`${base}: ${snap.action}`);
+        } else if (res.reason) {
+          snap.action = `Сигнал есть, но открытие отклонено: ${res.reason}`;
+        }
       }
     }
 
-    // persist sample only for the active (monitored) symbol
-    if (base === (activeSymbol ?? symbols[0]) && sig.ok) {
-      const keep = await db.spreadSample.create({
+    // persist sample for EVERY scanned symbol (screener keeps history per coin)
+    if (sig.ok) {
+      await db.spreadSample.create({
         data: {
           symbol: base,
           venueA: s.venueA,
@@ -599,7 +626,6 @@ export async function tick(activeSymbol?: string): Promise<TickResult> {
       if (old.length) {
         await db.spreadSample.deleteMany({ where: { id: { in: old.map((r) => r.id) } } });
       }
-      void keep;
     }
 
     snapshots.push(snap);
@@ -650,6 +676,7 @@ export async function buildCliConfig(): Promise<Record<string, unknown>> {
       watcherCheckLegs: true,
       stopLossWidenPct: s.stopLossWidenPct,
       maxHoldMinutes: s.maxHoldMinutes,
+      reentryCooldownSec: s.reentryCooldownSec,
     },
   };
 }

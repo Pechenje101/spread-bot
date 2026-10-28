@@ -17,6 +17,7 @@ import {
 import { Radio, RefreshCcw, TerminalSquare } from "lucide-react";
 import { toast } from "sonner";
 import { Monitor, type ChartMarker, type ChartPoint } from "./monitor";
+import { ScreenerPanel } from "./screener-panel";
 import { SettingsPanel } from "./settings-panel";
 import { PositionsPanel } from "./positions-panel";
 import { ExportConfigDialog } from "./export-dialog";
@@ -30,6 +31,7 @@ import type {
 
 const DEFAULT_POLL_MS = 3000;
 const MAX_CHART = 400;
+const SCREENER_MAX = 120; // точек истории на монету в скринере
 
 function midOf(b?: { bid: number; ask: number }): number | undefined {
   return b ? (b.bid + b.ask) / 2 : undefined;
@@ -43,6 +45,8 @@ export function Terminal() {
   const [closedPositions, setClosedPositions] = useState<PositionRow[]>([]);
   const [activeSymbol, setActiveSymbol] = useState<string>("");
   const [chart, setChart] = useState<ChartPoint[]>([]);
+  // истории по ВСЕМ монетам для спарклайнов скринера (сэмплы из БД + живые тики)
+  const [histories, setHistories] = useState<Record<string, ChartPoint[]>>({});
   const [lastTickMs, setLastTickMs] = useState<number | null>(null);
   const [busyOpen, setBusyOpen] = useState(false);
   const [busyClose, setBusyClose] = useState(false);
@@ -73,8 +77,8 @@ export function Terminal() {
       if (selectFirst && !activeSymbolRef.current && j.symbols.length) {
         setActiveSymbol(j.symbols[0]);
       }
-      // подсадка истории: только когда график пуст (после загрузки/сброса);
-      // иначе каждые 15 с живой график перезаписывался бы историей из БД
+      // подсадка истории: активный график — только когда он пуст (после загрузки/сброса);
+      // истории скринера обновляются по всем монетам из сэмплов БД
       const pts: ChartPoint[] = j.samples
         .filter((s) => s.symbol === (sym || j.symbols[0]))
         .map((s) => ({
@@ -85,6 +89,23 @@ export function Terminal() {
           pxB: s.midB ?? undefined,
         }));
       if (pts.length) setChart((prev) => (prev.length ? prev : pts.slice(-MAX_CHART)));
+      const grouped: Record<string, ChartPoint[]> = {};
+      for (const s of j.samples) {
+        (grouped[s.symbol] ??= []).push({
+          t: new Date(s.createdAt).getTime(),
+          gross: s.entrySpreadPct,
+          net: s.netEdgePct,
+          pxA: s.midA ?? undefined,
+          pxB: s.midB ?? undefined,
+        });
+      }
+      setHistories((prev) => {
+        const next = { ...prev };
+        for (const [k, v] of Object.entries(grouped)) {
+          next[k] = v.slice(-SCREENER_MAX);
+        }
+        return next;
+      });
       return j;
     } catch {
       return null;
@@ -141,7 +162,7 @@ export function Terminal() {
         setAccount(j.account);
         setLastTickMs(j.serverTimeMs);
 
-        // append live point for the active symbol
+        // живые точки: активный график + истории скринера по ВСЕМ монетам
         const sym = activeSymbolRef.current || j.settings.symbols[0];
         const snap = j.snapshots.find((s) => s.symbol === sym);
         if (snap?.ok && snap.sig) {
@@ -159,6 +180,24 @@ export function Terminal() {
             return next.slice(-MAX_CHART);
           });
         }
+        setHistories((prev) => {
+          let changed = false;
+          const next = { ...prev };
+          for (const s of j.snapshots) {
+            if (!s.ok || !s.sig) continue;
+            const arr = next[s.symbol] ? [...next[s.symbol]] : [];
+            arr.push({
+              t: j.serverTimeMs,
+              gross: s.sig.grossEntrySpreadPct,
+              net: s.sig.netEdgePct,
+              pxA: midOf(s.bookA),
+              pxB: midOf(s.bookB),
+            });
+            next[s.symbol] = arr.slice(-SCREENER_MAX);
+            changed = true;
+          }
+          return changed ? next : prev;
+        });
 
         // toast engine actions (dedup by text+minute)
         for (const s of j.snapshots) {
@@ -298,6 +337,7 @@ export function Terminal() {
       const j = await res.json();
       if (!j.ok) throw new Error(j.error ?? "reset failed");
       setChart([]);
+      setHistories({});
       seenActions.current.clear();
       await loadState();
       toast.success(
@@ -416,7 +456,7 @@ export function Terminal() {
               onSaved={() => loadState()}
             />
           </div>
-          <div className="order-1 lg:order-2 min-w-0">
+          <div className="order-1 lg:order-2 min-w-0 flex flex-col gap-4">
             <Monitor
               snapshot={snapshots.find((s) => s.symbol === activeSymbol) ?? snapshots[0]}
               settings={settings ?? undefined}
@@ -431,6 +471,13 @@ export function Terminal() {
               onTogglePause={() => setPaused((p) => !p)}
               pollMs={pollMs}
               onPollMsChange={setPollMs}
+            />
+            <ScreenerPanel
+              settings={settings ?? undefined}
+              snapshots={snapshots}
+              histories={histories}
+              activeSymbol={activeSymbol}
+              onSelectSymbol={selectSymbol}
             />
           </div>
           <div className="order-3 min-w-0 2xl:block lg:col-span-2 2xl:col-span-1">

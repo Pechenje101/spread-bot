@@ -202,3 +202,21 @@ Work Log:
 Stage Summary:
 - Веб-терминал: 7 багов исправлено (2 логических средней тяжести — чужие стаканы для exit и откат режима при сохранении, 5 пограничных/UX)
 - Python-ядро корректно (формулы, 9-шаговое исполнение, watcher, demo-учёт); 3 рекомендации к обсуждению: кулдаун после стоп-лосса, выравнивание сайзинга, строгий матч ног в leg-health
+
+---
+Task ID: 8
+Agent: Z.ai (main)
+Task: Исправление А/Б/В из аудита (Python-ядро) + скринер с реал-тайм графиками по всем монетам (веб).
+
+Work Log:
+- А (кулдаун ре-входа): run_spread_convergence.py — _emergency_close_ts() ищет в ledger последний закрытый stop_loss/max_hold по символу (stateless, closed_at/close_info); run_once читает reentryCooldownSec и пропускает entry с записью в журнал «reentry cooldown: Ns left». Обычные закрытия по схождению кулдаун НЕ включают. Ключ добавлен в оба шаблона конфигов (300с) + README_SPREAD_RU.md
+- Б (сайзинг): spread_convergence_executor.py — новый resolve_base_amount(): приоритет signal.qty_base_target (тот размер, что видел пользователь в сигнале), fallback trade_usd/max(px) при отсутствии сигнала; лог provenance в logs
+- В (матч ног): spread_watcher.py — _base_from_venue_symbol() нормализует символы бирж (SOLUSDT / SOL-USDT-SWAP / SOLUSDTSWAP / SOL.PERP / SOL → SOL; SOLVUSDT → SOLV — коллизия устранена), _leg_qty_from_snapshot матчит ТОЧНО по базе (quote из конфига + фолбэк USDT/USDC/USD), check_legs прокидывает quote
+- Тесты: +9 в test_spread_convergence.py (кулдаун блокирует/истекает/не действует на convergence/выкл по умолчанию; сайзинг signal/fallback/zero; нормализатор форматов; коллизия SOLV даёт leg_missing_long; OKX-формат ок; missing_short регресс) — весь сьют 418/418
+- Веб-паритет кулдауна: prisma BotSettings.reentryCooldownSec (default 300) + db push; serializeSettings/updateSettings (clamp 0..7d); tick: перед auto-open запрос последней закрытой stoploss/maxhold позиции по символу → блок с snap.action «ре-вход заблокирован кулдауном… ещё Nс»; поле в settings-panel; buildCliConfig отдаёт reentryCooldownSec в конфиг CLI
+- Скринер: engine.tick пишет сэмплы (gross/net/midA/midB) для ВСЕХ сканируемых символов (prune 400/символ); /api/state без symbol → последние 90 сэмплов на каждую монету; terminal.tsx — histories (Record<string, ChartPoint[]>) с подсадкой из БД + живые тики по всем snapshot'ам, cap 120; новый screener-panel.tsx — сетка карточек (2-3 колонки): статус-точка+лейбл (ожидание/ВХОД/В ПОЗИЦИИ/ВЫХОД/НЕТ ДАННЫХ), net-бейдж, SVG-спарклайн расхождения (gross area + net, zero-line) и цены (обе биржи), mid-цены в футере, клик → selectSymbol; спарклайны чистый SVG (vectorEffect non-scaling-stroke) — 8×2 графиков без оверхеда recharts
+- QA: pytest 418/418; ESLint 0; next build OK; браузер: скринер с WLD+SOL живой (спарклайны копятся с каждого тика), поле кулдауна в панели, state API отдаёт все монеты; dev-hydration warning — pre-existing (был и до задачи), prod-сборку не затрагивает
+
+Stage Summary:
+- Python: А/Б/В исправлены с тестами (418/418); поведение live-ядра: кулдаун после стоп-лосса (по умолчанию 300с в шаблонах), сайзинг = сигнальный, проверка ног без ложных срабатываний на похожие тикеры
+- Веб: скринер с живыми графиками спреда и цены по всем монетам watchlist + кулдаун ре-входа как в CLI (настраивается в панели, экспортируется в конфиг)
