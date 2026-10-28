@@ -1,0 +1,137 @@
+/** Client-side types mirroring the JSON shapes returned by the API routes. */
+
+export interface BookTop {
+  bid: number;
+  ask: number;
+}
+
+export interface SignalView {
+  longVenue: string; // venue id, e.g. "aster"
+  shortVenue: string;
+  grossEntrySpreadPct: number;
+  netEdgePct: number;
+  roundtripFeePct: number;
+  depthShortfall: boolean;
+  qtyBaseTarget: number;
+  longEntryPrice: number;
+  shortEntryPrice: number;
+  longWorstPrice: number;
+  shortWorstPrice: number;
+}
+
+export interface PositionView {
+  id: string;
+  openedAt: string;
+  holdMinutes: number;
+  entrySpreadPct: number;
+  entryNetEdgePct: number;
+  unrealizedPnlUsd: number;
+  unrealizedPct: number;
+  exitSpreadPct: number;
+  exit: boolean;
+  longExitPrice: number;
+  shortExitPrice: number;
+}
+
+export interface SymbolSnapshot {
+  symbol: string;
+  ok: boolean;
+  reason?: string;
+  venueA: string;
+  venueB: string;
+  bookA?: BookTop;
+  bookB?: BookTop;
+  sig?: SignalView;
+  entry: boolean;
+  position?: PositionView;
+  action?: string;
+}
+
+export interface DemoAccount {
+  startingBalanceUsdt: number;
+  balanceUsdt: number;
+  marginLockedUsdt: number;
+  freeMarginUsdt: number;
+  equityUsdt: number;
+  unrealizedPnlUsdt: number;
+  realizedGrossPnlUsdt: number;
+  feesPaidUsdt: number;
+  realizedNetPnlUsdt: number;
+  tradesClosed: number;
+  openCount: number;
+  wins: number;
+  losses: number;
+  winratePct: number | null;
+  returnPct: number | null;
+}
+
+export interface TerminalSettings {
+  mode: string; // demo | real
+  symbols: string[];
+  venueA: string;
+  venueB: string;
+  feeA: number;
+  feeB: number;
+  entryThresholdPct: number;
+  exitThresholdPct: number;
+  tradeUsdPerPair: number;
+  slippageBufferPct: number;
+  fundingBufferPct: number;
+  stopLossWidenPct: number;
+  maxHoldMinutes: number;
+  autoTrade: boolean;
+  demoStartingBalanceUsdt: number;
+}
+
+export interface TickResponse {
+  serverTimeMs: number;
+  mode: string;
+  snapshots: SymbolSnapshot[];
+  account: DemoAccount;
+  settings: TerminalSettings;
+}
+
+export interface PositionRow {
+  id: string;
+  mode: string;
+  symbol: string;
+  venueLong: string;
+  venueShort: string;
+  qtyBase: number;
+  tradeUsd: number;
+  entryLongPrice: number;
+  entryShortPrice: number;
+  entrySpreadPct: number;
+  entryNetEdgePct: number;
+  feesOpenUsd: number;
+  status: string;
+  exitLongPrice: number | null;
+  exitShortPrice: number | null;
+  exitSpreadPct: number | null;
+  feesCloseUsd: number | null;
+  grossPnlUsd: number | null;
+  netPnlUsd: number | null;
+  closeReason: string | null;
+  openedAt: string;
+  closedAt: string | null;
+}
+
+export interface SpreadSampleRow {
+  id: string;
+  symbol: string;
+  venueA: string;
+  venueB: string;
+  entrySpreadPct: number;
+  netEdgePct: number;
+  positionOpen: boolean;
+  createdAt: string;
+}
+
+export interface StateResponse {
+  settings: TerminalSettings;
+  symbols: string[];
+  account: DemoAccount;
+  openPositions: PositionRow[];
+  closedPositions: PositionRow[];
+  samples: SpreadSampleRow[];
+}

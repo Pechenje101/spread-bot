@@ -1,0 +1,79 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+// ── Единственные глобальные настройки терминала (singleton, id = "main") ──
+model BotSettings {
+  id             String   @id @default("main")
+  // "demo" | "real" — зеркалит mode из конфига CLI-бота
+  mode           String   @default("demo")
+  // watchlist: JSON-массив базовых тикеров, например ["ERA","SOL"]
+  symbols        String   @default("[\"ERA\"]")
+  // пара бирж (из: aster, bybit, binance, bitget, okx, hyperliquid)
+  venueA         String   @default("aster")
+  venueB         String   @default("bybit")
+  // taker-комиссии в % на сторону (зеркалит takerFeePct)
+  feeA           Float    @default(0.04)
+  feeB           Float    @default(0.055)
+  // пороги стратегии (гистерезис вход/выход)
+  entryThresholdPct Float @default(0.6)
+  exitThresholdPct  Float @default(0.2)
+  // объём на пару в USDT (на каждую ногу), как tradeUsdPerPair
+  tradeUsdPerPair   Float @default(1000)
+  // буферы
+  slippageBufferPct Float @default(0.05)
+  fundingBufferPct  Float @default(0.0)
+  // аварийные выходы: 0 = выключено (как в CLI-боте)
+  stopLossWidenPct  Float @default(0.0)
+  maxHoldMinutes    Int   @default(0)
+  // авто-исполнение сигналов в demo
+  autoTrade      Boolean  @default(true)
+  // виртуальный демо-баланс (применяется при первом старте; сброс через /api/reset)
+  demoStartingBalanceUsdt Float @default(10000)
+  updatedAt      DateTime @updatedAt
+}
+
+// ── Открытая/закрытая спред-позиция (одна запись = полный цикл пара) ──
+model Position {
+  id             String   @id @default(cuid())
+  mode           String   @default("demo") // demo | real
+  symbol         String   // базовый тикер, например ERA
+  venueLong      String
+  venueShort     String
+  qtyBase        Float
+  tradeUsd       Float
+  entryLongPrice  Float
+  entryShortPrice Float
+  entrySpreadPct  Float   // gross entry spread, %
+  entryNetEdgePct Float
+  feesOpenUsd     Float   @default(0)
+  status          String   @default("open") // open | closed
+  exitLongPrice   Float?
+  exitShortPrice  Float?
+  exitSpreadPct   Float?
+  feesCloseUsd    Float?
+  grossPnlUsd     Float?
+  netPnlUsd       Float?
+  closeReason     String?  // signal | manual | stoploss | maxhold
+  openedAt        DateTime @default(now())
+  closedAt        DateTime?
+}
+
+// ── История спреда для графика (хранится компактно, с очисткой) ──
+model SpreadSample {
+  id         String   @id @default(cuid())
+  symbol     String
+  venueA     String
+  venueB     String
+  entrySpreadPct Float // gross entry spread, %
+  netEdgePct     Float
+  positionOpen   Boolean @default(false)
+  createdAt  DateTime @default(now())
+
+  @@index([symbol, createdAt])
+}

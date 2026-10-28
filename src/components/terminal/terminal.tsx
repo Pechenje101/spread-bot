@@ -1,0 +1,387 @@
+"use client";
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from "@/components/ui/alert-dialog";
+import { Radio, RefreshCcw, TerminalSquare } from "lucide-react";
+import { toast } from "sonner";
+import { Monitor, type ChartPoint } from "./monitor";
+import { SettingsPanel } from "./settings-panel";
+import { PositionsPanel } from "./positions-panel";
+import { ExportConfigDialog } from "./export-dialog";
+import type {
+  PositionRow,
+  StateResponse,
+  SymbolSnapshot,
+  TerminalSettings,
+  TickResponse,
+} from "@/lib/terminal-types";
+
+const POLL_MS = 3000;
+const MAX_CHART = 400;
+
+export function Terminal() {
+  const [settings, setSettings] = useState<TerminalSettings | null>(null);
+  const [snapshots, setSnapshots] = useState<SymbolSnapshot[]>([]);
+  const [account, setAccount] = useState<TickResponse["account"] | null>(null);
+  const [openPositions, setOpenPositions] = useState<PositionRow[]>([]);
+  const [closedPositions, setClosedPositions] = useState<PositionRow[]>([]);
+  const [activeSymbol, setActiveSymbol] = useState<string>("");
+  const [chart, setChart] = useState<ChartPoint[]>([]);
+  const [lastTickMs, setLastTickMs] = useState<number | null>(null);
+  const [busyOpen, setBusyOpen] = useState(false);
+  const [busyClose, setBusyClose] = useState(false);
+  const [busyCloseId, setBusyCloseId] = useState<string | null>(null);
+  const [resetting, setResetting] = useState(false);
+
+  // refs for the polling loop
+  const activeSymbolRef = useRef("");
+  const modeRef = useRef("demo");
+  const busyRef = useRef(false);
+  const seenActions = useRef<Set<string>>(new Set());
+
+  activeSymbolRef.current = activeSymbol;
+  modeRef.current = settings?.mode ?? "demo";
+
+  // ── initial state load ──
+  const loadState = useCallback(async (selectFirst = false) => {
+    try {
+      const res = await fetch("/api/state");
+      if (!res.ok) throw new Error("state failed");
+      const j = (await res.json()) as StateResponse;
+      setSettings(j.settings);
+      setAccount(j.account);
+      setOpenPositions(j.openPositions);
+      setClosedPositions(j.closedPositions);
+      if (selectFirst && !activeSymbolRef.current && j.symbols.length) {
+        setActiveSymbol(j.symbols[0]);
+      }
+      // seed chart with stored samples of the active symbol
+      const sym = activeSymbolRef.current || j.symbols[0];
+      const pts: ChartPoint[] = j.samples
+        .filter((s) => s.symbol === sym)
+        .map((s) => ({ t: new Date(s.createdAt).getTime(), gross: s.entrySpreadPct, net: s.netEdgePct }));
+      if (pts.length) setChart(pts.slice(-MAX_CHART));
+      return j;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  useEffect(() => {
+    loadState(true);
+  }, [loadState]);
+
+  // ── polling tick ──
+  useEffect(() => {
+    let stopped = false;
+
+    const run = async () => {
+      if (busyRef.current || document.hidden) return;
+      busyRef.current = true;
+      try {
+        const res = await fetch("/api/tick", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ activeSymbol: activeSymbolRef.current || undefined }),
+        });
+        if (!res.ok) return;
+        const j = (await res.json()) as TickResponse;
+        if (stopped) return;
+        setSettings(j.settings);
+        setSnapshots(j.snapshots);
+        setAccount(j.account);
+        setLastTickMs(j.serverTimeMs);
+
+        // append live point for the active symbol
+        const sym = activeSymbolRef.current || j.settings.symbols[0];
+        const snap = j.snapshots.find((s) => s.symbol === sym);
+        if (snap?.ok && snap.sig) {
+          setChart((prev) => {
+            const next = [...prev, { t: j.serverTimeMs, gross: snap.sig!.grossEntrySpreadPct, net: snap.sig!.netEdgePct }];
+            return next.slice(-MAX_CHART);
+          });
+        }
+
+        // toast engine actions (dedup by text+minute)
+        for (const s of j.snapshots) {
+          if (!s.action) continue;
+          const key = `${s.action}@${Math.floor(Date.now() / 60000)}`;
+          if (seenActions.current.has(key)) continue;
+          seenActions.current.add(key);
+          if (seenActions.current.size > 200) seenActions.current.clear();
+          if (s.action.startsWith("Открыто")) toast.success(`${s.symbol}: ${s.action}`);
+          else if (s.action.startsWith("Закрыто по сигналу")) toast.info(`${s.symbol}: ${s.action}`);
+          else if (s.action.startsWith("Аварийное")) toast.warning(`${s.symbol}: ${s.action}`);
+          else toast.message(`${s.symbol}: ${s.action}`);
+        }
+      } catch {
+        /* network hiccup — next tick will retry */
+      } finally {
+        busyRef.current = false;
+      }
+    };
+
+    run();
+    const id = setInterval(run, POLL_MS);
+    // refresh positions history every ~15 s alongside the tick loop
+    const stateId = setInterval(() => {
+      if (!document.hidden) loadState();
+    }, 15000);
+    return () => {
+      stopped = true;
+      clearInterval(id);
+      clearInterval(stateId);
+    };
+  }, [loadState]);
+
+  // ── actions ──
+  const openSpread = async (symbol?: string) => {
+    const sym = symbol ?? activeSymbol;
+    setBusyOpen(true);
+    try {
+      const res = await fetch("/api/positions/open", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ symbol: sym }),
+      });
+      const j = await res.json();
+      if (j.ok) {
+        toast.success(`${sym}: спред открыт (2 ноги, VWAP по стакану)`);
+        if (j.warning) toast.warning(j.warning);
+      } else {
+        toast.error(j.reason ?? "Не удалось открыть");
+      }
+    } catch {
+      toast.error("Сетевая ошибка");
+    } finally {
+      setBusyOpen(false);
+    }
+  };
+
+  const closeSpread = async (positionId?: string, symbol?: string) => {
+    const id = positionId ?? snapshots.find((s) => s.symbol === (symbol ?? activeSymbol))?.position?.id;
+    if (!id) {
+      toast.error("Открытая позиция не найдена");
+      return;
+    }
+    if (positionId) setBusyCloseId(positionId);
+    else setBusyClose(true);
+    try {
+      const res = await fetch("/api/positions/close", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ id, reason: "manual" }),
+      });
+      const j = await res.json();
+      if (j.ok) toast.success("Спред закрыт, цикл записан в историю");
+      else toast.error(j.reason ?? "Не удалось закрыть");
+    } catch {
+      toast.error("Сетевая ошибка");
+    } finally {
+      setBusyCloseId(null);
+      setBusyClose(false);
+    }
+  };
+
+  const switchMode = async (mode: "demo" | "real") => {
+    try {
+      const res = await fetch("/api/settings", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ mode }),
+      });
+      const j = await res.json();
+      if (!res.ok || !j.ok) throw new Error(j.error ?? "switch failed");
+      setSettings((prev) => (prev ? { ...prev, mode } : prev));
+      toast.success(
+        mode === "demo"
+          ? "Демо-режим: бумажная торговля по реальным стаканам"
+          : "Режим real: исполнение передаётся локальному CLI-боту"
+      );
+    } catch {
+      toast.error("Не удалось переключить режим");
+    }
+  };
+
+  const resetDemo = async () => {
+    setResetting(true);
+    try {
+      const res = await fetch("/api/reset", { method: "POST" });
+      const j = await res.json();
+      if (!j.ok) throw new Error(j.error ?? "reset failed");
+      setChart([]);
+      seenActions.current.clear();
+      await loadState();
+      toast.success(
+        `Демо сброшено: удалено ${j.deletedPositions} поз., история стартует с баланса $${fmtBalance(settings?.demoStartingBalanceUsdt ?? 10000)}`
+      );
+    } catch {
+      toast.error("Не удалось сбросить демо");
+    } finally {
+      setResetting(false);
+    }
+  };
+
+  const mode = settings?.mode ?? "demo";
+
+  return (
+    <div className="min-h-screen flex flex-col">
+      {/* ── Header ── */}
+      <header className="sticky top-0 z-40 border-b border-border bg-background/90 backdrop-blur">
+        <div className="mx-auto max-w-[1600px] px-4 py-2.5 flex flex-wrap items-center gap-3">
+          <div className="flex items-center gap-2 min-w-0">
+            <div className="flex h-8 w-8 items-center justify-center rounded-md bg-primary/15 border border-primary/30">
+              <TerminalSquare className="h-4.5 w-4.5 text-primary" />
+            </div>
+            <div className="min-w-0">
+              <h1 className="text-sm font-semibold leading-tight truncate">
+                Spread Arb Terminal
+              </h1>
+              <p className="text-[11px] text-muted-foreground leading-tight">
+                спред-конвергенция перпетуалов · funding-arb
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1 ml-auto order-3 sm:order-none w-full sm:w-auto justify-end">
+            <div className="flex rounded-md border border-border overflow-hidden">
+              <button
+                className={`px-3 py-1.5 text-xs font-medium transition-colors ${
+                  mode === "demo" ? "bg-emerald-500/20 text-emerald-300" : "text-muted-foreground hover:bg-accent"
+                }`}
+                onClick={() => mode !== "demo" && switchMode("demo")}
+              >
+                ДЕМО
+              </button>
+              <button
+                className={`px-3 py-1.5 text-xs font-medium transition-colors ${
+                  mode === "real" ? "bg-rose-500/20 text-rose-300" : "text-muted-foreground hover:bg-accent"
+                }`}
+                onClick={() => mode !== "real" && switchMode("real")}
+              >
+                РЕАЛ
+              </button>
+            </div>
+            <ExportConfigDialog />
+            <AlertDialog>
+              <AlertDialogTrigger asChild>
+                <Button variant="outline" size="sm" className="gap-1.5" disabled={resetting}>
+                  {resetting ? null : <RefreshCcw className="h-3.5 w-3.5" />}
+                  Сброс демо
+                </Button>
+              </AlertDialogTrigger>
+              <AlertDialogContent>
+                <AlertDialogHeader>
+                  <AlertDialogTitle>Сбросить демо-счёт?</AlertDialogTitle>
+                  <AlertDialogDescription>
+                    Будут удалены все демо-позиции и история циклов, баланс вернётся к стартовому.
+                    Действие необратимо.
+                  </AlertDialogDescription>
+                </AlertDialogHeader>
+                <AlertDialogFooter>
+                  <AlertDialogCancel>Отмена</AlertDialogCancel>
+                  <AlertDialogAction onClick={resetDemo}>Сбросить</AlertDialogAction>
+                </AlertDialogFooter>
+              </AlertDialogContent>
+            </AlertDialog>
+          </div>
+
+          <div className="flex items-center gap-2 order-2">
+            <Badge
+              className={
+                mode === "demo"
+                  ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/40"
+                  : "bg-rose-500/15 text-rose-300 border border-rose-500/40 pulse-dot"
+              }
+            >
+              <Radio className="h-3 w-3 mr-1" />
+              {mode === "demo" ? "DEMO · виртуальный баланс" : "REAL · через CLI-бота"}
+            </Badge>
+            <Badge variant="outline" className="num">
+              эквити ${account ? fmtBalance(account.equityUsdt) : "—"}
+            </Badge>
+          </div>
+        </div>
+      </header>
+
+      {/* ── Live-mode banner ── */}
+      {mode === "real" ? (
+        <div className="border-b border-rose-500/25 bg-rose-500/10">
+          <p className="mx-auto max-w-[1600px] px-4 py-1.5 text-xs text-rose-200">
+            Режим real: веб-терминал показывает те же сигналы, но ордера не отправляет. Исполнение —
+            локальным CLI-ботом: экспортируйте конфиг (кнопка выше) и запустите{" "}
+            <code className="bg-rose-500/15 px-1 rounded num">python3 scripts/execution/run_spread_convergence.py --config config.json</code>
+            . API-ключи хранятся только на вашей машине.
+          </p>
+        </div>
+      ) : null}
+
+      {/* ── Main grid ── */}
+      <main className="mx-auto w-full max-w-[1600px] flex-1 px-4 py-4">
+        <div className="grid gap-4 lg:grid-cols-[300px_minmax(0,1fr)] 2xl:grid-cols-[300px_minmax(0,1fr)_360px]">
+          <div className="order-2 lg:order-1 min-w-0">
+            <SettingsPanel
+              settings={settings ?? undefined}
+              snapshots={snapshots}
+              activeSymbol={activeSymbol}
+              onSelectSymbol={setActiveSymbol}
+              onSaved={() => loadState()}
+            />
+          </div>
+          <div className="order-1 lg:order-2 min-w-0">
+            <Monitor
+              snapshot={snapshots.find((s) => s.symbol === activeSymbol) ?? snapshots[0]}
+              settings={settings ?? undefined}
+              chart={chart}
+              busyOpen={busyOpen}
+              busyClose={busyClose}
+              onOpen={() => openSpread()}
+              onClose={() => closeSpread()}
+              lastTickMs={lastTickMs}
+            />
+          </div>
+          <div className="order-3 min-w-0 2xl:block lg:col-span-2 2xl:col-span-1">
+            <PositionsPanel
+              account={account ?? undefined}
+              openPositions={openPositions}
+              closedPositions={closedPositions}
+              snapshots={snapshots}
+              busyCloseId={busyCloseId}
+              onClose={(id) => closeSpread(id)}
+              onSelectSymbol={setActiveSymbol}
+            />
+          </div>
+        </div>
+      </main>
+
+      {/* ── Footer ── */}
+      <footer className="mt-auto border-t border-border">
+        <div className="mx-auto max-w-[1600px] px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
+          <span>
+            Демо: исполнения симулируются по реальным стаканам (VWAP, 50 уровней) с taker-комиссиями.
+            Мониторинг активен, пока открыта вкладка.
+          </span>
+          <span className="num">
+            tick 3 c · book limit 50 · сигналы только по ask/bid, никогда last/mark
+          </span>
+        </div>
+      </footer>
+    </div>
+  );
+}
+
+function fmtBalance(v: number): string {
+  return v.toLocaleString("ru-RU", { maximumFractionDigits: 0 });
+}

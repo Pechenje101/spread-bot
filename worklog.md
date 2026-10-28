@@ -132,3 +132,27 @@ Stage Summary:
 - Ключевой вывод отчёта: результат — верхняя граница «идеального исполнения»; при реалистичном слиппедже 0.5–0.8%/круг нужен порог входа ~1.2–1.5% или maker-исполнение
 - Артефакты: download/Бэктест_DOODUSDT_AsterDex_Bybit.pdf (10 стр.), download/backtest_DOOD_trades.csv, download/assets/bt_*.png, download/assets/cover_dood_source.html
 - Скрипты (персистентные): scripts/fetch_dood.py, backtest_dood.py, extra_stats.py, make_charts.py, build_report.py, merge_pdf.py; данные scripts/data_*.json, backtest_*.json
+
+---
+Task ID: 5
+Agent: Z.ai (main)
+Task: Веб-интерфейс для спред-бота — Spread Arb Terminal (Next.js 16): красивый и простой терминал с живым мониторингом, демо-режимом (любые суммы/монеты) и режимом real.
+
+Work Log:
+- Инициализировал fullstack-окружение (Next.js 16 + TypeScript + Tailwind 4 + shadcn/ui + Prisma/SQLite)
+- Прочитал scripts/market/spread_signal.py и scripts/core/demo_account.py — портировал сигнальную математику и демо-учёт 1:1 в TS
+- prisma/schema.prisma: BotSettings (singleton: mode, symbols, venues, fees, пороги, объём, буферы, SL, maxHold, autoTrade, стартовый баланс), Position (полный цикл пары: вход/выход, комиссии, gross/net PnL, причина закрытия), SpreadSample (история спреда для графика, prune до 400 точек/символ)
+- src/lib/venues.ts: адаптеры 6 бирж (aster, bybit, binance, bitget, okx, hyperliquid) — унифицированный стакан [price, qtyBase], OKX ctVal-конверсия с кэшем, таймауты 7с
+- src/lib/signal.ts: vwapFill / computeEntrySignal / computeExitSignal / decideEntry — точный порт spread_signal.py (только исполняемые цены, авто-направление по топ-ask)
+- src/lib/engine.ts: getSettings/updateSettings (валидация), computeAccount (баланс = стартовый + Σ net PnL закрытых, маржа 1x = 2×объём, freeMargin, эквити), openPosition/closePosition (мьютекс), tick (скан watchlist, авто-вход net_edge≥порога, авто-выход: сигнал/стоп-лосс «шире входа»/maxHold — только в demo), buildCliConfig (экспорт в формат funding-arb)
+- API: POST /api/tick, GET /api/state, GET+PUT /api/settings, POST /api/positions/{open,close}, POST /api/reset, GET /api/export-config
+- UI (src/components/terminal/*): тёмная тема (emerald/violet, oklch), шапка с переключателем ДЕМО/РЕАЛ и эквити; watchlist-чипы с живыми net-edge бейджами; монитор (gross/net крупно, статус-пилюля, кнопки открыть/закрыть); recharts-график gross+net с линией порога входа; карточки ног ЛОНГ/ШОРТ с VWAP/худшим уровнем/комиссией; демо-счёт (эквити, маржа, PnL, winrate), позиции, история циклов; панель настроек; диалог экспорта конфига для CLI
+- Режим real: баннер-инструкция, исполнение у локального CLI-бота (экспорт config.json), ордера из веба не отправляются
+- Фиксы по ходу: computeAccount не экспортировалась; symbols приходил JSON-строкой → serializeSettings; float-артефакты SQLite REAL (r6-округление); draft watchlist не обновлялся при точечном сохранении; ось Y графика обрезалась
+- QA: ESLint 0 ошибок (funding-arb-upstream исключён из линта); agent-browser: рендер, открытие/закрытие спреда кнопками (PnL и баланс корректны: цикл ERA net −7.01$ при мгновенном закрытии — физично), добавление SOL, переключение режимов, экспорт, сброс, мобильная раскладка 390px и широкая 1720px — всё ок
+
+Stage Summary:
+- Spread Arb Terminal работает на живых стаканах Aster↔Bybit (ERA, SOL проверены): сигнал строго по ask/bid с VWAP 50 уровней, net_edge после круга taker-комиссий и буферов, гистерезис порогов вход/выход
+- Демо-режим полностью автономен: виртуальный баланс (стартовый настраивается), маржа 1x, любые монеты (до 8) и суммы, авто- и ручное исполнение, стоп-лосс/maxHold, отдельная история; сброс кнопкой
+- Real-режим — мост к CLI-боту: те же сигналы + генерация config.json (mode/dry_run/пороги/биржи/комиссии) для run_spread_convergence.py; ключи только на машине пользователя
+- Файлы: src/lib/{venues,signal,engine,terminal-types,format}.ts, src/app/api/{tick,state,settings,positions/*,reset,export-config}/route.ts, src/components/terminal/{terminal,monitor,settings-panel,positions-panel,export-dialog}.tsx
