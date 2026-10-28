@@ -5,6 +5,7 @@ import {
   ResponsiveContainer,
   AreaChart,
   Area,
+  LineChart,
   Line,
   XAxis,
   YAxis,
@@ -15,6 +16,13 @@ import {
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
   Tooltip,
@@ -22,7 +30,7 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
-import { AlertTriangle, ArrowDownRight, ArrowUpRight, Loader2 } from "lucide-react";
+import { AlertTriangle, ArrowDownRight, ArrowUpRight, Loader2, Pause, Play } from "lucide-react";
 import type { SymbolSnapshot, TerminalSettings } from "@/lib/terminal-types";
 import { VENUES, type VenueId } from "@/lib/venues";
 import { fmtPct, fmtPx, fmtQty, fmtTime, fmtUsd } from "@/lib/format";
@@ -31,17 +39,31 @@ export interface ChartPoint {
   t: number;
   gross: number;
   net: number;
+  pxA?: number; // mid-цена монеты на бирже A
+  pxB?: number; // mid-цена монеты на бирже B
+}
+
+/** Вертикальная отметка события (вход/выход позиции) на графиках. */
+export interface ChartMarker {
+  t: number;
+  label: string;
+  color: string;
 }
 
 interface MonitorProps {
   snapshot: SymbolSnapshot | undefined;
   settings: TerminalSettings | undefined;
   chart: ChartPoint[];
+  markers: ChartMarker[];
   busyOpen: boolean;
   busyClose: boolean;
   onOpen: () => void;
   onClose: () => void;
   lastTickMs: number | null;
+  paused: boolean;
+  onTogglePause: () => void;
+  pollMs: number;
+  onPollMsChange: (ms: number) => void;
 }
 
 function venueName(id: string): string {
@@ -83,11 +105,16 @@ export function Monitor({
   snapshot,
   settings,
   chart,
+  markers,
   busyOpen,
   busyClose,
   onOpen,
   onClose,
   lastTickMs,
+  paused,
+  onTogglePause,
+  pollMs,
+  onPollMsChange,
 }: MonitorProps) {
   const sig = snapshot?.sig;
   const pos = snapshot?.position;
@@ -102,8 +129,62 @@ export function Monitor({
   const longTop = longIsA ? snapshot?.bookA : snapshot?.bookB;
   const shortTop = longIsA ? snapshot?.bookB : snapshot?.bookA;
 
-  const chartData = useMemo(() => chart.map((p) => ({ ...p, time: fmtTime(new Date(p.t).toISOString()) })), [chart]);
+  const chartData = useMemo(() => chart, [chart]);
   const entryThreshold = settings?.entryThresholdPct ?? 0.6;
+  const exitThreshold = settings?.exitThresholdPct ?? 0.2;
+  const venueAId = (snapshot?.venueA ?? settings?.venueA ?? "") as VenueId;
+  const venueBId = (snapshot?.venueB ?? settings?.venueB ?? "") as VenueId;
+
+  // маркеры, попадающие в текущее окно графика (категориальных прыжков нет — ось числовая)
+  const winMarkers = useMemo(() => {
+    if (chartData.length < 2 || !markers.length) return [];
+    const t0 = chartData[0].t;
+    const t1 = chartData[chartData.length - 1].t;
+    return markers.filter((m) => m.t >= t0 && m.t <= t1);
+  }, [chartData, markers]);
+
+  // Y-домен расхождения: всегда вмещает обе линии порогов, чтобы они не пропадали из кадра
+  const spreadDomain = useMemo<[number, number]>(() => {
+    let lo = Math.min(0, exitThreshold);
+    let hi = Math.max(0, entryThreshold);
+    for (const p of chartData) {
+      if (p.gross < lo) lo = p.gross;
+      if (p.gross > hi) hi = p.gross;
+      if (p.net < lo) lo = p.net;
+      if (p.net > hi) hi = p.net;
+    }
+    const pad = Math.max((hi - lo) * 0.08, 0.02);
+    return [Math.round((lo - pad) * 1000) / 1000, Math.round((hi + pad) * 1000) / 1000];
+  }, [chartData, entryThreshold, exitThreshold]);
+
+  const timeAxis = (
+    <XAxis
+      dataKey="t"
+      type="number"
+      domain={["dataMin", "dataMax"]}
+      tick={{ fontSize: 10, fill: "#8b90a0" }}
+      tickLine={false}
+      axisLine={false}
+      minTickGap={40}
+      tickFormatter={(v: number) => fmtTime(new Date(v).toISOString())}
+    />
+  );
+
+  const spreadTooltip = (
+    <RTooltip
+      contentStyle={{
+        background: "oklch(0.19 0.02 265)",
+        border: "1px solid oklch(0.34 0.02 265 / 55%)",
+        borderRadius: 8,
+        fontSize: 12,
+      }}
+      labelFormatter={(t) => fmtTime(new Date(Number(t)).toISOString())}
+      formatter={(value: number | string, name: string) => [
+        `${Number(value).toFixed(3)}%`,
+        name === "gross" ? "gross спред" : "net edge",
+      ]}
+    />
+  );
 
   return (
     <div className="flex flex-col gap-4 min-w-0">
@@ -225,17 +306,50 @@ export function Monitor({
         </CardContent>
       </Card>
 
-      {/* ── Chart ── */}
+      {/* ── Chart: divergence (real-time) ── */}
       <Card>
         <CardHeader className="pb-0">
-          <CardTitle className="text-sm font-medium text-muted-foreground">
-            История спреда · gross (фиолет.) и net edge (зелён.) · % · порог входа {entryThreshold}%
-          </CardTitle>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <CardTitle className="text-sm font-medium text-muted-foreground">
+              Расхождение ·{" "}
+              <span className="text-foreground num font-semibold">{snapshot?.symbol ?? "—"}</span>
+              <span className="hidden sm:inline">
+                {" "}· gross (фиолет.) / net edge (зелён.) · %
+              </span>
+            </CardTitle>
+            <div className="flex items-center gap-2">
+              {paused ? (
+                <Badge variant="outline" className="text-amber-400 border-amber-500/40 gap-1">
+                  <span className="h-1.5 w-1.5 rounded-full bg-amber-400" /> ПАУЗА
+                </Badge>
+              ) : null}
+              <Select value={String(pollMs)} onValueChange={(v) => onPollMsChange(Number(v))}>
+                <SelectTrigger className="h-7 w-[86px] text-xs" aria-label="Интервал обновления">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="3000">3 сек</SelectItem>
+                  <SelectItem value="5000">5 сек</SelectItem>
+                  <SelectItem value="10000">10 сек</SelectItem>
+                  <SelectItem value="30000">30 сек</SelectItem>
+                </SelectContent>
+              </Select>
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-7 gap-1.5 px-2.5 text-xs"
+                onClick={onTogglePause}
+              >
+                {paused ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
+                {paused ? "Пуск" : "Пауза"}
+              </Button>
+            </div>
+          </div>
         </CardHeader>
-        <CardContent className="h-56 pt-2">
+        <CardContent className="h-52 pt-2">
           {chartData.length < 2 ? (
             <div className="h-full flex items-center justify-center text-sm text-muted-foreground">
-              Собираем данные тиков… (обновление каждые ~3 с, пока открыта вкладка)
+              Собираем данные тиков… (живое обновление раз в {Math.round(pollMs / 1000)} с, пока открыта вкладка)
             </div>
           ) : (
             <ResponsiveContainer width="100%" height="100%">
@@ -247,8 +361,62 @@ export function Monitor({
                   </linearGradient>
                 </defs>
                 <CartesianGrid strokeDasharray="3 3" stroke="oklch(0.35 0.02 265 / 40%)" />
-                <XAxis dataKey="time" tick={{ fontSize: 10, fill: "#8b90a0" }} tickLine={false} axisLine={false} minTickGap={40} />
-                <YAxis tick={{ fontSize: 10, fill: "#8b90a0" }} tickLine={false} axisLine={false} tickFormatter={(v: number) => `${v}%`} width={64} domain={["auto", "auto"]} />
+                {timeAxis}
+                <YAxis tick={{ fontSize: 10, fill: "#8b90a0" }} tickLine={false} axisLine={false} tickFormatter={(v: number) => `${v}%`} width={64} domain={spreadDomain} />
+                {spreadTooltip}
+                <ReferenceLine y={0} stroke="oklch(0.5 0.015 265)" strokeDasharray="2 4" />
+                <ReferenceLine y={entryThreshold} stroke="#fbbf24" strokeDasharray="6 4" label={{ value: "вход", fontSize: 10, fill: "#fbbf24", position: "right" }} />
+                <ReferenceLine y={exitThreshold} stroke="#38bdf8" strokeDasharray="4 4" label={{ value: "выход", fontSize: 10, fill: "#38bdf8", position: "right" }} />
+                {winMarkers.map((m, i) => (
+                  <ReferenceLine
+                    key={`${m.t}-${i}`}
+                    x={m.t}
+                    stroke={m.color}
+                    strokeDasharray="2 3"
+                    label={{ value: m.label, fontSize: 10, fill: m.color, position: "insideTopLeft" }}
+                  />
+                ))}
+                <Area type="monotone" dataKey="gross" stroke="#a78bfa" strokeWidth={1.6} fill="url(#grossFill)" isAnimationActive={false} />
+                <Line type="monotone" dataKey="net" stroke="#34d399" strokeWidth={1.4} dot={false} isAnimationActive={false} />
+              </AreaChart>
+            </ResponsiveContainer>
+          )}
+        </CardContent>
+
+        {/* ── Цена монеты на обеих биржах (mid, реал-тайм) ── */}
+        <div className="px-6 pb-1">
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
+            <p className="text-xs text-muted-foreground">
+              Цена · <span className="text-foreground num font-semibold">{snapshot?.symbol ?? "—"}</span> · mid bid/ask по биржам
+            </p>
+            <div className="flex items-center gap-3 text-[11px] text-muted-foreground">
+              <span className="inline-flex items-center gap-1.5">
+                <span className="h-2 w-2 rounded-full bg-cyan-400" /> {venueName(venueAId)}
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="h-2 w-2 rounded-full bg-orange-400" /> {venueName(venueBId)}
+              </span>
+            </div>
+          </div>
+        </div>
+        <CardContent className="h-40 pt-1 pb-4">
+          {chartData.length < 2 ? (
+            <div className="h-full flex items-center justify-center text-sm text-muted-foreground">
+              Ждём тиков для графика цены…
+            </div>
+          ) : (
+            <ResponsiveContainer width="100%" height="100%">
+              <LineChart data={chartData} margin={{ top: 6, right: 8, left: 0, bottom: 0 }}>
+                <CartesianGrid strokeDasharray="3 3" stroke="oklch(0.35 0.02 265 / 40%)" />
+                {timeAxis}
+                <YAxis
+                  tick={{ fontSize: 10, fill: "#8b90a0" }}
+                  tickLine={false}
+                  axisLine={false}
+                  width={64}
+                  domain={["auto", "auto"]}
+                  tickFormatter={(v: number) => fmtPx(v)}
+                />
                 <RTooltip
                   contentStyle={{
                     background: "oklch(0.19 0.02 265)",
@@ -256,16 +424,23 @@ export function Monitor({
                     borderRadius: 8,
                     fontSize: 12,
                   }}
+                  labelFormatter={(t) => fmtTime(new Date(Number(t)).toISOString())}
                   formatter={(value: number | string, name: string) => [
-                    `${Number(value).toFixed(3)}%`,
-                    name === "gross" ? "gross спред" : "net edge",
+                    fmtPx(Number(value)),
+                    name === "pxA" ? venueName(venueAId) : venueName(venueBId),
                   ]}
                 />
-                <ReferenceLine y={0} stroke="oklch(0.5 0.015 265)" strokeDasharray="2 4" />
-                <ReferenceLine y={entryThreshold} stroke="#fbbf24" strokeDasharray="6 4" label={{ value: "вход", fontSize: 10, fill: "#fbbf24", position: "right" }} />
-                <Area type="monotone" dataKey="gross" stroke="#a78bfa" strokeWidth={1.6} fill="url(#grossFill)" isAnimationActive={false} />
-                <Line type="monotone" dataKey="net" stroke="#34d399" strokeWidth={1.4} dot={false} isAnimationActive={false} />
-              </AreaChart>
+                {winMarkers.map((m, i) => (
+                  <ReferenceLine
+                    key={`${m.t}-${i}`}
+                    x={m.t}
+                    stroke={m.color}
+                    strokeDasharray="2 3"
+                  />
+                ))}
+                <Line type="monotone" dataKey="pxA" stroke="#22d3ee" strokeWidth={1.5} dot={false} isAnimationActive={false} connectNulls={false} />
+                <Line type="monotone" dataKey="pxB" stroke="#fb923c" strokeWidth={1.5} dot={false} isAnimationActive={false} connectNulls={false} />
+              </LineChart>
             </ResponsiveContainer>
           )}
         </CardContent>

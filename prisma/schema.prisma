@@ -72,6 +72,10 @@ model SpreadSample {
   venueB     String
   entrySpreadPct Float // gross entry spread, %
   netEdgePct     Float
+  // mid-цены монеты на обеих биржах на момент тика (для графика цены);
+  // nullable: старые сэмплы записаны без цен
+  midA       Float?
+  midB       Float?
   positionOpen   Boolean @default(false)
   createdAt  DateTime @default(now())
 

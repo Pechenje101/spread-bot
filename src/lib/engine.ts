@@ -560,6 +560,9 @@ export async function tick(activeSymbol?: string): Promise<TickResult> {
           venueB: s.venueB,
           entrySpreadPct: sig.grossEntrySpreadPct,
           netEdgePct: sig.netEdgePct,
+          // mid-цены монеты для реал-тайм графика цены
+          midA: round6((a.bids[0][0] + a.asks[0][0]) / 2),
+          midB: round6((b.bids[0][0] + b.asks[0][0]) / 2),
           positionOpen: Boolean(pos),
         },
       });

@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -16,7 +16,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Radio, RefreshCcw, TerminalSquare } from "lucide-react";
 import { toast } from "sonner";
-import { Monitor, type ChartPoint } from "./monitor";
+import { Monitor, type ChartMarker, type ChartPoint } from "./monitor";
 import { SettingsPanel } from "./settings-panel";
 import { PositionsPanel } from "./positions-panel";
 import { ExportConfigDialog } from "./export-dialog";
@@ -28,8 +28,12 @@ import type {
   TickResponse,
 } from "@/lib/terminal-types";
 
-const POLL_MS = 3000;
+const DEFAULT_POLL_MS = 3000;
 const MAX_CHART = 400;
+
+function midOf(b?: { bid: number; ask: number }): number | undefined {
+  return b ? (b.bid + b.ask) / 2 : undefined;
+}
 
 export function Terminal() {
   const [settings, setSettings] = useState<TerminalSettings | null>(null);
@@ -44,6 +48,8 @@ export function Terminal() {
   const [busyClose, setBusyClose] = useState(false);
   const [busyCloseId, setBusyCloseId] = useState<string | null>(null);
   const [resetting, setResetting] = useState(false);
+  const [pollMs, setPollMs] = useState(DEFAULT_POLL_MS);
+  const [paused, setPaused] = useState(false);
 
   // refs for the polling loop
   const activeSymbolRef = useRef("");
@@ -71,7 +77,13 @@ export function Terminal() {
       const sym = activeSymbolRef.current || j.symbols[0];
       const pts: ChartPoint[] = j.samples
         .filter((s) => s.symbol === sym)
-        .map((s) => ({ t: new Date(s.createdAt).getTime(), gross: s.entrySpreadPct, net: s.netEdgePct }));
+        .map((s) => ({
+          t: new Date(s.createdAt).getTime(),
+          gross: s.entrySpreadPct,
+          net: s.netEdgePct,
+          pxA: s.midA ?? undefined,
+          pxB: s.midB ?? undefined,
+        }));
       if (pts.length) setChart(pts.slice(-MAX_CHART));
       return j;
     } catch {
@@ -83,12 +95,37 @@ export function Terminal() {
     loadState(true);
   }, [loadState]);
 
+  // ── переключение рабочей монеты: сброс графика + подсадка истории из БД ──
+  const selectSymbol = useCallback(async (sym: string) => {
+    if (sym === activeSymbolRef.current) return;
+    activeSymbolRef.current = sym;
+    setActiveSymbol(sym);
+    setChart([]);
+    try {
+      const res = await fetch(`/api/state?symbol=${encodeURIComponent(sym)}`);
+      if (!res.ok) return;
+      const j = (await res.json()) as StateResponse;
+      const pts: ChartPoint[] = j.samples
+        .filter((s) => s.symbol === sym)
+        .map((s) => ({
+          t: new Date(s.createdAt).getTime(),
+          gross: s.entrySpreadPct,
+          net: s.netEdgePct,
+          pxA: s.midA ?? undefined,
+          pxB: s.midB ?? undefined,
+        }));
+      if (pts.length) setChart(pts.slice(-MAX_CHART));
+    } catch {
+      /* нет истории — график начнётся со следующего тика */
+    }
+  }, []);
+
   // ── polling tick ──
   useEffect(() => {
     let stopped = false;
 
     const run = async () => {
-      if (busyRef.current || document.hidden) return;
+      if (paused || busyRef.current || document.hidden) return;
       busyRef.current = true;
       try {
         const res = await fetch("/api/tick", {
@@ -109,7 +146,16 @@ export function Terminal() {
         const snap = j.snapshots.find((s) => s.symbol === sym);
         if (snap?.ok && snap.sig) {
           setChart((prev) => {
-            const next = [...prev, { t: j.serverTimeMs, gross: snap.sig!.grossEntrySpreadPct, net: snap.sig!.netEdgePct }];
+            const next = [
+              ...prev,
+              {
+                t: j.serverTimeMs,
+                gross: snap.sig!.grossEntrySpreadPct,
+                net: snap.sig!.netEdgePct,
+                pxA: midOf(snap.bookA),
+                pxB: midOf(snap.bookB),
+              },
+            ];
             return next.slice(-MAX_CHART);
           });
         }
@@ -134,17 +180,35 @@ export function Terminal() {
     };
 
     run();
-    const id = setInterval(run, POLL_MS);
+    const id = setInterval(run, pollMs);
     // refresh positions history every ~15 s alongside the tick loop
     const stateId = setInterval(() => {
-      if (!document.hidden) loadState();
+      if (!paused && !document.hidden) loadState();
     }, 15000);
     return () => {
       stopped = true;
       clearInterval(id);
       clearInterval(stateId);
     };
-  }, [loadState]);
+  }, [loadState, pollMs, paused]);
+
+  // ── маркеры входа/выхода позиций по активной монете (для графиков) ──
+  const chartMarkers = useMemo<ChartMarker[]>(() => {
+    const sym = activeSymbol;
+    if (!sym) return [];
+    const out: ChartMarker[] = [];
+    for (const p of openPositions) {
+      if (p.symbol === sym) {
+        out.push({ t: new Date(p.openedAt).getTime(), label: "вход", color: "#34d399" });
+      }
+    }
+    for (const p of closedPositions.slice(0, 12)) {
+      if (p.symbol === sym && p.closedAt) {
+        out.push({ t: new Date(p.closedAt).getTime(), label: "выход", color: "#fbbf24" });
+      }
+    }
+    return out.sort((a, b) => a.t - b.t);
+  }, [openPositions, closedPositions, activeSymbol]);
 
   // ── actions ──
   const openSpread = async (symbol?: string) => {
@@ -336,7 +400,7 @@ export function Terminal() {
               settings={settings ?? undefined}
               snapshots={snapshots}
               activeSymbol={activeSymbol}
-              onSelectSymbol={setActiveSymbol}
+              onSelectSymbol={selectSymbol}
               onSaved={() => loadState()}
             />
           </div>
@@ -345,11 +409,16 @@ export function Terminal() {
               snapshot={snapshots.find((s) => s.symbol === activeSymbol) ?? snapshots[0]}
               settings={settings ?? undefined}
               chart={chart}
+              markers={chartMarkers}
               busyOpen={busyOpen}
               busyClose={busyClose}
               onOpen={() => openSpread()}
               onClose={() => closeSpread()}
               lastTickMs={lastTickMs}
+              paused={paused}
+              onTogglePause={() => setPaused((p) => !p)}
+              pollMs={pollMs}
+              onPollMsChange={setPollMs}
             />
           </div>
           <div className="order-3 min-w-0 2xl:block lg:col-span-2 2xl:col-span-1">
@@ -360,7 +429,7 @@ export function Terminal() {
               snapshots={snapshots}
               busyCloseId={busyCloseId}
               onClose={(id) => closeSpread(id)}
-              onSelectSymbol={setActiveSymbol}
+              onSelectSymbol={selectSymbol}
             />
           </div>
         </div>
@@ -374,7 +443,7 @@ export function Terminal() {
             Мониторинг активен, пока открыта вкладка.
           </span>
           <span className="num">
-            tick 3 c · book limit 50 · сигналы только по ask/bid, никогда last/mark
+            live-графики · tick {Math.round(pollMs / 1000)} с{paused ? " · ПАУЗА" : ""} · book limit 50 · сигналы только по ask/bid, никогда last/mark
           </span>
         </div>
       </footer>

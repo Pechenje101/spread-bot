@@ -123,6 +123,8 @@ export interface SpreadSampleRow {
   venueB: string;
   entrySpreadPct: number;
   netEdgePct: number;
+  midA: number | null;
+  midB: number | null;
   positionOpen: boolean;
   createdAt: string;
 }
