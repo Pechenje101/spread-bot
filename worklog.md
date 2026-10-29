@@ -305,3 +305,21 @@ Work Log:
 - terminal-types.ts: leverage/maxOpenPairs в TerminalSettings, leverage в PositionRow, SymbolCatalogItem/Response
 
 QA (agent-browser): каталог загрузил 300 пар aster×bybit (DOOD/ERA в списке), поиск+добавление DOOD одним кликом; quick-плечо 5 → сервер 5 → панель 5, маржа $2000→$400; цикл открыть→авто-закрытие по сигналу (вход 0.086% < порога выхода 0.2% — корректно); глобальный лимит: maxOpenPairs=1 → вторая пара отклонена «Достигнут лимит…»; экспорт конфига: maxConcurrentPairs=3, leverage=1; мобильная вёрстка 390px ок; hydration-error на чистой загрузке отсутствует (был артефактом HMR); lint чист, 0 ошибок консоли, 0 500-х в dev.log. Демо-счёт сброшен после тестов, настройки восстановлены (exit 0.2, maxOpenPairs 3, leverage 1).
+
+---
+Task ID: 12
+Agent: Z.ai (main)
+Task: Глубокое ревью (PDF, 2026-10-29) — аудит внедрения правок, завершение оставшихся фиксов.
+
+Work Log:
+- Найдено и прочитано ревью полностью: upload/«Глубокое ревью обновлённого проекта spread-convergence bot.pdf» (22 стр.): P0.1–P0.4, P1.1–P1.7, §7 веб, §8 бэктест, §10 фазы A–D, §11 release gates, §13 гигиена
+- Аудит показал: предыдущая сессия уже внедрила Фазу A (пп.1–7) и Фазу B (intent journal + recovery, strategy_lock, reconcile startup+периодический) и веб-фиксы 7.2/7.3/7.4/7.5 — тесты test_phase_a_safety.py (30) + test_phase_b_reliability.py покрывают каждый пункт ссылками на ревью; полный pytest собирался и проходил (534)
+- ДОДЕЛАНО (оставшийся пробел Фазы A-2): run_cash_and_carry.py — legacy cash-and-carry контур слал реальные spot+фьючерс ордера БЕЗ allowlist-гейта (дефолт binance); добавлен assert_live_ready_venues([venue_type]) в run_cycle при dry_run=False — та же модель, что у spread-convergence; demo не затронут; override FARB_ALLOW_UNSAFE_VENUES_LIVE=1 сохранён
+- Тесты: +5 в test_phase_a_safety.py (§10): binance/okx/hyperliquid REAL → SystemExit; bybit REAL → проходит гейт (sentinel killed-state); demo binance → без гейта; оператор-override работает. Прогон: 539 passed (534+5)
+- Гигиена репо (§13): в КОРНЕВОМ репо .env и db/custom.db оказались ЗАСЛЕЖЕНЫ git'ом (правило .env* добавлено позже файлов — ревью прямо предупреждало «не считать .gitignore доказательством»); git rm --cached оба, /db/ добавлен в .gitignore; секретов не было (только DATABASE_URL) — отзыв ключей не требуется; upstream .gitignore уже покрывает data/ (ledger'ы, journal'ы, *.jsonl)
+- Release gates (§11) прогнаны: pytest 539/539, compileall OK, ESLint 0, next build PASS
+
+Stage Summary:
+- Все пункты Фазы A ревью закрыты и покрыты тестами: allowlist только aster/bybit/bitget для real-ордеров во ВСЕХ контурах (spread-convergence, legacy pure-futures — полный блок, cash-and-carry — новый гейт); P1.1 ok=False при naked/skewed/unknown; P1.5 Bitget reduceOnly через реальный execute_trades; P1.6 ошибки position API ≠ flat
+- Фаза B в рабочем объёме: durable intent journal с детерминированными client_oid + recovery по старту, межпроцессный лок на symbol, source-of-truth reconciliation (hedged/skewed/naked/flat-self-heal/unverified) в runner и watcher
+- Отложено осознанно (не «фиксы», а следующая фаза ревью): единый OrderResult dataclass и типизированные состояния (B-1/B-7), операционка Фазы C (systemd/healthcheck/metrics), исследовательская Фаза D (walk-forward, out-of-sample, execution-failure simulation) — allowlist уже закрывает практический риск непроверенных адаптеров

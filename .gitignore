@@ -36,6 +36,9 @@ yarn-error.log*
 # vercel
 .vercel
 
+# runtime data (SQLite database — never publish)
+/db/
+
 
 # typescript
 *.tsbuildinfo
