@@ -1,0 +1,1053 @@
+     1→#!/usr/bin/env python3
+     2→"""OKX spot + USDT-SWAP venue adapter."""
+     3→
+     4→from __future__ import annotations
+     5→
+     6→import base64
+     7→import hashlib
+     8→import hmac
+     9→import json
+    10→import os
+    11→import random
+    12→import sys
+    13→import time
+    14→import urllib.error
+    15→import urllib.parse
+    16→import urllib.request
+    17→from typing import Any, Optional
+    18→
+    19→from core.config import resolve_timeframes
+    20→from venues.http_util import (
+    21→    credentials_file,
+    22→    http_get_json,
+    23→    parse_kline_ohlcv,
+    24→    rules_for_price,
+    25→)
+    26→
+    27→BASE = "https://www.okx.com"
+    28→CONFIG_PATH = credentials_file()
+    29→_symbol_rules_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+    30→_futures_rules_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+    31→_initialized_symbols: set[str] = set()
+    32→_env_loaded = False
+    33→_acct_config_cache: tuple[float, dict] | None = None
+    34→_futures_ticker_loaded_at: float = 0.0
+    35→_futures_ticker_prices: dict[str, float] = {}
+    36→
+    37→
+    38→def _ensure_env() -> None:
+    39→    global _env_loaded
+    40→    if _env_loaded:
+    41→        return
+    42→    if os.environ.get("OKX_API_KEY"):
+    43→        _env_loaded = True
+    44→        return
+    45→    try:
+    46→        with open(CONFIG_PATH) as f:
+    47→            for k, v in json.load(f).get("env", {}).items():
+    48→                if v and k not in os.environ:
+    49→                    os.environ[k] = str(v)
+    50→    except (OSError, json.JSONDecodeError):
+    51→        pass
+    52→    _env_loaded = True
+    53→
+    54→
+    55→def _get_key() -> str:
+    56→    _ensure_env()
+    57→    return os.environ.get("OKX_API_KEY") or ""
+    58→
+    59→
+    60→def _get_secret() -> str:
+    61→    _ensure_env()
+    62→    return os.environ.get("OKX_SECRET_KEY") or ""
+    63→
+    64→
+    65→def _get_pass() -> str:
+    66→    _ensure_env()
+    67→    return os.environ.get("OKX_PASSPHRASE") or ""
+    68→
+    69→
+    70→def _sign(timestamp: str, method: str, path: str, body: str) -> str:
+    71→    prehash = timestamp + method.upper() + path + body
+    72→    return base64.b64encode(
+    73→        hmac.new(_get_secret().encode(), prehash.encode(), hashlib.sha256).digest()
+    74→    ).decode()
+    75→
+    76→
+    77→def _api_call(
+    78→    method: str, path: str, params: Optional[dict] = None, body: Optional[dict] = None
+    79→) -> dict:
+    80→    key, secret, passp = _get_key(), _get_secret(), _get_pass()
+    81→    if not (key and secret and passp):
+    82→        raise RuntimeError(
+    83→            "OKX API credentials missing: please set OKX_API_KEY / OKX_SECRET_KEY / OKX_PASSPHRASE, "
+    84→            "or configure them in ~/.funding-arb/credentials.json under env."
+    85→        )
+    86→
+    87→    query = urllib.parse.urlencode(params) if params else ""
+    88→    body_str = json.dumps(body) if body else ""
+    89→    full_path = path + ("?" + query if query else "")
+    90→
+    91→    retries = 3 if method == "GET" else 1
+    92→    last_err: Optional[Exception] = None
+    93→    for attempt in range(retries):
+    94→        ts = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())
+    95→        sig = _sign(ts, method, full_path, body_str)
+    96→        headers = {
+    97→            "OK-ACCESS-KEY": key,
+    98→            "OK-ACCESS-SIGN": sig,
+    99→            "OK-ACCESS-TIMESTAMP": ts,
+   100→            "OK-ACCESS-PASSPHRASE": passp,
+   101→            "Content-Type": "application/json",
+   102→            "User-Agent": "Mozilla/5.0 (compatible; funding-arb/1.0)",
+   103→        }
+   104→        url = BASE + full_path
+   105→        req = urllib.request.Request(url, headers=headers, method=method)
+   106→        if body_str:
+   107→            req.data = body_str.encode()
+   108→        try:
+   109→            with urllib.request.urlopen(req, timeout=15) as resp:
+   110→                data = json.loads(resp.read().decode())
+   111→            if data.get("code") != "0":
+   112→                raise RuntimeError(
+   113→                    f"OKX API error: {data.get('msg', data.get('code'))}"
+   114→                )
+   115→            return data
+   116→        except Exception as e:
+   117→            last_err = e
+   118→            if method == "GET" and attempt < retries - 1:
+   119→                time.sleep(0.5 * (attempt + 1))
+   120→                continue
+   121→            raise
+   122→    raise last_err if last_err else RuntimeError("okx _api_call failed")
+   123→
+   124→
+   125→def _inst_id(asset: str, quote: str = "USDT") -> str:
+   126→    return f"{asset.upper()}-{quote.upper()}"
+   127→
+   128→
+   129→def _sz_precision(val: float) -> int:
+   130→    """Decimal places for lotSz/tickSz; avoids str(1e-06) having no decimal point, which would give precision 0."""
+   131→    s = f"{val:.12f}".rstrip("0")
+   132→    if "." in s:
+   133→        return len(s.split(".")[1])
+   134→    return 0
+   135→
+   136→
+   137→def _swap_inst_id(asset: str, quote: str = "USDT") -> str:
+   138→    return f"{asset.upper()}-{quote.upper()}-SWAP"
+   139→
+   140→
+   141→class OkxSpotVenue:
+   142→    venue_id = "okx"
+   143→
+   144→    GRANULARITY_MAP: dict[str, str] = {
+   145→        "1m": "1m",
+   146→        "3m": "3m",
+   147→        "5m": "5m",
+   148→        "15m": "15m",
+   149→        "30m": "30m",
+   150→        "1h": "1H",
+   151→        "2h": "2H",
+   152→        "4h": "4H",
+   153→        "6h": "6H",
+   154→        "12h": "12H",
+   155→        "1day": "1D",
+   156→        "1d": "1D",
+   157→        "1week": "1W",
+   158→        "1w": "1W",
+   159→    }
+   160→
+   161→    def get_ticker(self, pair: str) -> float:
+   162→        inst = pair
+   163→        url = f"{BASE}/api/v5/market/ticker?instId={inst}"
+   164→        try:
+   165→            data = http_get_json(url)
+   166→            return float(data.get("data", [{}])[0].get("last", 0))
+   167→        except Exception:
+   168→            return 0.0
+   169→
+   170→    def get_futures_ticker(self, pair: str) -> float:
+   171→        """Perpetual last price. pair can be BTCUSDT (auto-converted to BTC-USDT-SWAP) or a full instId."""
+   172→        inst = pair
+   173→        if "-" not in pair:
+   174→            # BTCUSDT → BTC-USDT-SWAP
+   175→            base = pair.replace("USDT", "")
+   176→            if base:
+   177→                inst = f"{base}-USDT-SWAP"
+   178→        url = f"{BASE}/api/v5/market/ticker?instId={inst}"
+   179→        try:
+   180→            data = http_get_json(url)
+   181→            return float(data.get("data", [{}])[0].get("last", 0))
+   182→        except Exception:
+   183→            return 0.0
+   184→
+   185→    def get_all_futures_tickers(self, cache_sec: int = 5) -> dict[str, float]:
+   186→        """Bulk SWAP last prices {BTCUSDT: price, BTC-USDT-SWAP: price}. Cached briefly."""
+   187→        global _futures_ticker_loaded_at, _futures_ticker_prices
+   188→        now = time.time()
+   189→        if _futures_ticker_prices and (now - _futures_ticker_loaded_at) < cache_sec:
+   190→            return dict(_futures_ticker_prices)
+   191→        try:
+   192→            rows = http_get_json(f"{BASE}/api/v5/market/tickers?instType=SWAP").get(
+   193→                "data", []
+   194→            )
+   195→            new_prices: dict[str, float] = {}
+   196→            for r in rows:
+   197→                inst_id = str(r.get("instId", "")).upper()
+   198→                last = float(r.get("last", 0) or 0)
+   199→                if not inst_id or last <= 0:
+   200→                    continue
+   201→                # Map both formats: BTC-USDT-SWAP → BTCUSDT
+   202→                new_prices[inst_id] = last  # e.g. "BTC-USDT-SWAP"
+   203→                if "-USDT-SWAP" in inst_id:
+   204→                    base = inst_id.replace("-USDT-SWAP", "")
+   205→                    new_prices[f"{base}USDT"] = last
+   206→            _futures_ticker_prices = new_prices
+   207→            _futures_ticker_loaded_at = now
+   208→        except Exception:
+   209→            pass
+   210→        return dict(_futures_ticker_prices)
+   211→
+   212→    def get_klines(
+   213→        self, pair: str, granularity: str = "1day", limit: int = 200
+   214→    ) -> list:
+   215→        bar = self.GRANULARITY_MAP.get(granularity, granularity)
+   216→        url = f"{BASE}/api/v5/market/candles?instId={pair}&bar={bar}&limit={limit}"
+   217→        try:
+   218→            data = http_get_json(url)
+   219→            rows = data.get("data", [])
+   220→            return list(reversed(rows))
+   221→        except Exception:
+   222→            return []
+   223→
+   224→    def fetch_symbol_rules(
+   225→        self, pair: str, cache_sec: int = 3600
+   226→    ) -> Optional[dict[str, Any]]:
+   227→        now = time.time()
+   228→        cached = _symbol_rules_cache.get(pair)
+   229→        if cached and (now - cached[0]) < cache_sec:
+   230→            return dict(cached[1])
+   231→        url = f"{BASE}/api/v5/public/instruments?instType=SPOT&instId={pair}"
+   232→        try:
+   233→            payload = http_get_json(url)
+   234→        except Exception:
+   235→            return dict(cached[1]) if cached else None
+   236→        rows = payload.get("data", [])
+   237→        if not rows:
+   238→            return dict(cached[1]) if cached else None
+   239→        info = rows[0]
+   240→        lot_sz = float(info.get("lotSz", "0.00000001"))
+   241→        min_sz = float(info.get("minSz", "0"))
+   242→        tick_sz = float(info.get("tickSz", "0.01"))
+   243→        qty_prec = _sz_precision(lot_sz)
+   244→        quote_prec = _sz_precision(tick_sz) or 2
+   245→        rules = {
+   246→            "symbol": pair,
+   247→            "min_trade_usdt": 0,
+   248→            "min_trade_base": max(min_sz, lot_sz),
+   249→            "quantity_precision": qty_prec,
+   250→            "quote_precision": quote_prec,
+   251→            "status": "live" if info.get("state") == "live" else "",
+   252→        }
+   253→        _symbol_rules_cache[pair] = (now, rules)
+   254→        return dict(rules)
+   255→
+   256→    def fetch_futures_symbol_rules(
+   257→        self, pair: str, cache_sec: int = 3600
+   258→    ) -> dict[str, Any] | None:
+   259→        now = time.time()
+   260→        cached = _futures_rules_cache.get(pair)
+   261→        if cached and (now - cached[0]) < cache_sec:
+   262→            return dict(cached[1])
+   263→        asset = pair.replace("USDT", "") if pair.endswith("USDT") else pair
+   264→        swap = _swap_inst_id(asset)
+   265→        url = f"{BASE}/api/v5/public/instruments?instType=SWAP&instId={swap}"
+   266→        try:
+   267→            payload = http_get_json(url)
+   268→        except Exception:
+   269→            return dict(cached[1]) if cached else None
+   270→        rows = payload.get("data", [])
+   271→        if not rows:
+   272→            return dict(cached[1]) if cached else None
+   273→        info = rows[0]
+   274→        lot_sz = float(info.get("lotSz", "1"))
+   275→        min_sz = float(info.get("minSz", "1"))
+   276→        ct_val = float(info.get("ctVal", "1"))
+   277→        tick_sz = float(info.get("tickSz", "0.01"))
+   278→        qty_prec = _sz_precision(lot_sz)
+   279→        rules = {
+   280→            "symbol": pair,
+   281→            "min_trade_usdt": 0,
+   282→            "min_trade_base": max(min_sz * ct_val, lot_sz),
+   283→            "quantity_precision": qty_prec,
+   284→            "quote_precision": _sz_precision(tick_sz) or 2,
+   285→            "ct_val": ct_val,
+   286→            "status": "live" if info.get("state") == "live" else "",
+   287→        }
+   288→        _futures_rules_cache[pair] = (now, rules)
+   289→        return dict(rules)
+   290→
+   291→    def _get_account_config(self, cache_sec: int = 300) -> dict[str, Any]:
+   292→        """GET /api/v5/account/config — acctLv / autoLoan / enableSpotBorrow etc. (with TTL cache)."""
+   293→        global _acct_config_cache
+   294→        now = time.time()
+   295→        if _acct_config_cache and (now - _acct_config_cache[0]) < cache_sec:
+   296→            return dict(_acct_config_cache[1])
+   297→        try:
+   298→            data = _api_call("GET", "/api/v5/account/config")
+   299→            rows = data.get("data") or []
+   300→            cfg = rows[0] if rows else {}
+   301→        except Exception:
+   302→            return {}
+   303→        if cfg:
+   304→            _acct_config_cache = (now, cfg)
+   305→        return dict(cfg)
+   306→
+   307→    def _is_unified_margin_account(self, cfg: dict[str, Any] | None = None) -> bool:
+   308→        """Under multi-currency/portfolio margin mode, spot+margin+derivatives share the trading account; no separate transfer needed."""
+   309→        cfg = cfg if cfg is not None else self._get_account_config()
+   310→        return str(cfg.get("acctLv", "")) in ("3", "4")
+   311→
+   312→    def transfer_asset(
+   313→        self, asset: str, amount: float, from_account: str, to_account: str
+   314→    ) -> bool:
+   315→        # Under all OKX account modes, margin lives in the trading account (18); spot↔margin needs no transfer
+   316→        if "margin" in (from_account, to_account):
+   317→            return True
+   318→
+   319→        if from_account == "spot" and to_account == "futures":
+   320→            okx_from, okx_to = "18", "27"
+   321→        elif from_account == "futures" and to_account == "spot":
+   322→            okx_from, okx_to = "27", "18"
+   323→        else:
+   324→            return False
+   325→        try:
+   326→            _api_call(
+   327→                "POST",
+   328→                "/api/v5/asset/transfer",
+   329→                body={
+   330→                    "from": okx_from,
+   331→                    "to": okx_to,
+   332→                    "currency": asset.upper(),
+   333→                    "amount": f"{amount:.8f}".rstrip("0").rstrip("."),
+   334→                },
+   335→            )
+   336→            return True
+   337→        except Exception:
+   338→            return False
+   339→
+   340→    def fetch_asset_market(
+   341→        self, asset: str, quote: str = "USDT", cfg: dict[str, Any] | None = None
+   342→    ) -> dict[str, Any]:
+   343→        pair = _inst_id(asset, quote)
+   344→        price = self.get_ticker(pair)
+   345→        rules = self.fetch_symbol_rules(pair)
+   346→        if rules is None:
+   347→            return {
+   348→                "symbol": asset,
+   349→                "price": price,
+   350→                "rules_error": True,
+   351→                "venue": self.venue_id,
+   352→            }
+   353→        limits = rules_for_price(rules, price)
+   354→        cfg = cfg or {}
+   355→        tf = resolve_timeframes(cfg)
+   356→        klines_1d = [
+   357→            parse_kline_ohlcv(k)
+   358→            for k in self.get_klines(pair, tf["slow"]["interval"], tf["slow"]["limit"])
+   359→            if k
+   360→        ]
+   361→        klines_4h = [
+   362→            parse_kline_ohlcv(k)
+   363→            for k in self.get_klines(pair, tf["mid"]["interval"], tf["mid"]["limit"])
+   364→            if k
+   365→        ]
+   366→        klines_1w = [
+   367→            parse_kline_ohlcv(k)
+   368→            for k in self.get_klines(
+   369→                pair, tf["macro"]["interval"], tf["macro"]["limit"]
+   370→            )
+   371→            if k
+   372→        ]
+   373→        return {
+   374→            "symbol": asset,
+   375→            "pair": pair,
+   376→            "price": price,
+   377→            "rules_error": False,
+   378→            "venue": self.venue_id,
+   379→            "symbol_rules": rules,
+   380→            **limits,
+   381→            "klines_1d": klines_1d,
+   382→            "klines_4h": klines_4h,
+   383→            "klines_1w": klines_1w,
+   384→        }
+   385→
+   386→    def fetch_balances(self, coins: list[str]) -> dict[str, float]:
+   387→        balances: dict[str, float] = {c: 0.0 for c in coins}
+   388→        data = _api_call("GET", "/api/v5/account/balance", params={"ccy": ""})
+   389→        for detail in data.get("data", []):
+   390→            for item in detail.get("details", []):
+   391→                coin = str(item.get("ccy", "")).upper()
+   392→                if coin in balances:
+   393→                    balances[coin] = float(item.get("availBal", item.get("cashBal", 0)))
+   394→        return balances
+   395→
+   396→    def fetch_live_state(self, assets: list[str]) -> dict[str, Any]:
+   397→        balances = self.fetch_balances(assets)
+   398→
+   399→        positions: dict[str, dict[str, Any]] = {}
+   400→        try:
+   401→            pos_data = _api_call("GET", "/api/v5/account/positions")
+   402→            for pos in pos_data.get("data", []):
+   403→                inst = str(pos.get("instId", ""))
+   404→                if not inst.endswith("-SWAP"):
+   405→                    continue
+   406→                base = inst.split("-")[0]
+   407→                amt = float(pos.get("pos", 0))
+   408→                if abs(amt) < 1e-9:
+   409→                    continue
+   410→                positions[base] = {
+   411→                    "amount": abs(amt),
+   412→                    "side": "long" if amt > 0 else "short",
+   413→                    "entry_price": float(pos.get("avgPx", 0) or 0),
+   414→                    "unrealized_pnl": float(pos.get("upl", 0) or 0),
+   415→                    "leverage": float(pos.get("lever", 1) or 1),
+   416→                }
+   417→        except Exception:
+   418→            pass
+   419→
+   420→        return {"balances": balances, "futures_positions": positions}
+   421→
+   422→    def fetch_futures_positions(self, quote: str = "USDT") -> list[dict[str, Any]]:
+   423→        """USDT perpetual position list (single endpoint, raises on failure)."""
+   424→        pos_data = _api_call("GET", "/api/v5/account/positions")
+   425→        quote_u = quote.upper()
+   426→        out: list[dict[str, Any]] = []
+   427→        for pos in pos_data.get("data", []) or []:
+   428→            inst = str(pos.get("instId", ""))
+   429→            if not inst.endswith(f"-{quote_u}-SWAP"):
+   430→                continue
+   431→            amt = float(pos.get("pos", 0) or 0)
+   432→            if abs(amt) <= 1e-12:
+   433→                continue
+   434→            base = inst.split("-")[0]
+   435→            out.append(
+   436→                {
+   437→                    "symbol": f"{base}{quote_u}",
+   438→                    "side": "long" if amt > 0 else "short",
+   439→                    "qty": abs(amt),
+   440→                    "entry_price": float(pos.get("avgPx", 0) or 0),
+   441→                    "liq_price": float(pos.get("liqPx", 0) or 0),
+   442→                    "leverage": float(pos.get("lever", 1) or 1),
+   443→                    "unrealized_pnl": float(pos.get("upl", 0) or 0),
+   444→                }
+   445→            )
+   446→        return out
+   447→
+   448→    def initialize_futures_symbol(self, pair: str) -> None:
+   449→        if pair in _initialized_symbols:
+   450→            return
+   451→        asset = pair.replace("USDT", "") if pair.endswith("USDT") else pair
+   452→        swap = _swap_inst_id(asset)
+   453→        try:
+   454→            _api_call(
+   455→                "POST",
+   456→                "/api/v5/account/set-position-mode",
+   457→                body={"posMode": "net_mode"},
+   458→            )
+   459→        except Exception:
+   460→            pass
+   461→        try:
+   462→            _api_call(
+   463→                "POST",
+   464→                "/api/v5/account/set-leverage",
+   465→                body={
+   466→                    "instId": swap,
+   467→                    "lever": "1",
+   468→                    "mgnMode": "isolated",
+   469→                },
+   470→            )
+   471→        except Exception:
+   472→            pass
+   473→        _initialized_symbols.add(pair)
+   474→
+   475→    # ── cross margin (Reverse C&C: borrow-sell / buy-repay) ──────────────────────
+   476→
+   477→    def _quote_ccy(self, pair: str) -> str:
+   478→        if "-" in pair:
+   479→            return pair.split("-")[-1].upper()
+   480→        if pair.endswith("USDT"):
+   481→            return "USDT"
+   482→        return "USDT"
+   483→
+   484→    def _base_ccy(self, pair: str) -> str:
+   485→        if "-" in pair:
+   486→            return pair.split("-")[0].upper()
+   487→        if pair.endswith("USDT"):
+   488→            return pair[:-4].upper()
+   489→        return pair.upper()
+   490→
+   491→    def _can_borrow_for_sell(self, pair: str) -> bool:
+   492→        """Simple account mode: pair-level cross margin, supports reverse if max-loan side=sell has available borrow."""
+   493→        try:
+   494→            data = _api_call(
+   495→                "GET",
+   496→                "/api/v5/account/max-loan",
+   497→                params={
+   498→                    "instId": pair,
+   499→                    "mgnMode": "cross",
+   500→                    "mgnCcy": self._quote_ccy(pair),
+   501→                },
+   502→            )
+   503→            base = self._base_ccy(pair)
+   504→            for row in data.get("data", []):
+   505→                if str(row.get("ccy", "")).upper() != base:
+   506→                    continue
+   507→                if str(row.get("side", "")).lower() == "sell":
+   508→                    return float(row.get("maxLoan", 0) or 0) > 0
+   509→        except Exception:
+   510→            return False
+   511→        return False
+   512→
+   513→    def supports_reverse_arbitrage(self) -> bool:
+   514→        """Reverse spot leg capability: tests via actual max-loan / borrow toggle rather than inferring from acctLv alone.
+   515→
+   516→        Simple mode acctLv=2: pair-level cross margin orders implicitly borrow (consistent with web margin);
+   517→        Multi-currency acctLv=3/4: account-level autoLoan oversell; Spot+enableSpotBorrow also supported.
+   518→        Assumes the code path works when no API keys are present (for paper/dry-run scanning).
+   519→        """
+   520→        if not (_get_key() and _get_secret()):
+   521→            return True
+   522→        cfg = self._get_account_config()
+   523→        if not cfg:
+   524→            return False
+   525→        acct_lv = str(cfg.get("acctLv", ""))
+   526→        if acct_lv in ("3", "4"):
+   527→            return True
+   528→        if acct_lv == "1" and cfg.get("enableSpotBorrow"):
+   529→            return True
+   530→        if acct_lv == "2":
+   531→            return self._can_borrow_for_sell(_inst_id("ETH", "USDT"))
+   532→        return False
+   533→
+   534→    def _ensure_margin_auto_flags(self, side_effect: str) -> None:
+   535→        """Multi-currency/portfolio margin: enable autoLoan/autoRepay before placing orders. Simple mode uses manual borrow/repay or ccy cross-margin orders."""
+   536→        cfg = self._get_account_config()
+   537→        if str(cfg.get("acctLv", "")) not in ("3", "4"):
+   538→            return
+   539→        se = side_effect.lower()
+   540→        try:
+   541→            if se == "auto_borrow":
+   542→                _api_call(
+   543→                    "POST", "/api/v5/account/set-auto-loan", body={"autoLoan": True}
+   544→                )
+   545→            elif se == "auto_repay":
+   546→                _api_call(
+   547→                    "POST", "/api/v5/account/set-auto-repay", body={"autoRepay": True}
+   548→                )
+   549→        except Exception:
+   550→            pass
+   551→
+   552→    def fetch_margin_debt(self, assets: list[str]) -> dict[str, float]:
+   553→        """Per-coin liabilities: balance.liab (Spot/Multi-currency/Portfolio) + MARGIN position liab (Simple mode)."""
+   554→        debt: dict[str, float] = {a.upper(): 0.0 for a in assets}
+   555→        try:
+   556→            data = _api_call("GET", "/api/v5/account/balance", params={"ccy": ""})
+   557→            for acct in data.get("data", []):
+   558→                for item in acct.get("details", []):
+   559→                    coin = str(item.get("ccy", "")).upper()
+   560→                    if coin in debt:
+   561→                        debt[coin] = abs(float(item.get("liab", 0) or 0))
+   562→        except Exception as e:
+   563→            print(f"okx fetch_margin_debt balance failed: {e}", file=sys.stderr)
+   564→        # In Simple mode, margin liabilities are tracked on MARGIN position's liab/liabCcy
+   565→        try:
+   566→            pos = _api_call(
+   567→                "GET", "/api/v5/account/positions", params={"instType": "MARGIN"}
+   568→            )
+   569→            for p in pos.get("data", []):
+   570→                coin = str(p.get("liabCcy", "")).upper()
+   571→                liab = abs(float(p.get("liab", 0) or 0))
+   572→                if coin in debt:
+   573→                    debt[coin] += liab
+   574→        except Exception as e:
+   575→            print(f"okx fetch_margin_debt positions failed: {e}", file=sys.stderr)
+   576→        return debt
+   577→
+   578→    def _margin_borrow_repay(self, asset: str, amount: float, side: str) -> bool:
+   579→        """POST /api/v5/account/spot-manual-borrow-repay (only applicable when Spot mode has borrowing enabled)."""
+   580→        try:
+   581→            _api_call(
+   582→                "POST",
+   583→                "/api/v5/account/spot-manual-borrow-repay",
+   584→                body={
+   585→                    "ccy": asset.upper(),
+   586→                    "side": side,
+   587→                    "amt": f"{amount:.8f}".rstrip("0").rstrip("."),
+   588→                },
+   589→            )
+   590→            return True
+   591→        except Exception as e:
+   592→            print(f"okx margin {side} {asset} failed: {e}", file=sys.stderr)
+   593→            return False
+   594→
+   595→    def margin_borrow(self, asset: str, amount: float) -> bool:
+   596→        cfg = self._get_account_config()
+   597→        lv = str(cfg.get("acctLv", ""))
+   598→        if lv in ("3", "4"):
+   599→            # Multi-currency/portfolio margin: borrowing is triggered by autoLoan at order time
+   600→            self._ensure_margin_auto_flags("auto_borrow")
+   601→            return True
+   602→        if lv == "2":
+   603→            # Simple mode: tdMode=cross orders implicitly borrow; no manual borrow needed or allowed
+   604→            return True
+   605→        return self._margin_borrow_repay(asset, amount, "borrow")
+   606→
+   607→    def margin_repay(self, asset: str, amount: float) -> bool:
+   608→        cfg = self._get_account_config()
+   609→        lv = str(cfg.get("acctLv", ""))
+   610→        if lv in ("3", "4"):
+   611→            self._ensure_margin_auto_flags("auto_repay")
+   612→            return True
+   613→        if lv == "2":
+   614→            # Simple mode: closing MARGIN positions automatically repays principal and interest (per official docs)
+   615→            return True
+   616→        return self._margin_borrow_repay(asset, amount, "repay")
+   617→
+   618→    def place_margin_order(
+   619→        self,
+   620→        pair: str,
+   621→        side: str,
+   622→        amount_base: float,
+   623→        quantity_precision: int = 6,
+   624→        ref_price: float = 0.0,
+   625→        side_effect: str = "",
+   626→    ) -> tuple[bool, dict[str, Any]]:
+   627→        """Cross margin order (tdMode=cross).
+   628→
+   629→        acctLv=2 Simple mode: requires ccy=margin coin; sell orders implicitly borrow, buy closing automatically repays principal and interest.
+   630→        acctLv=3/4: depends on set-auto-loan / set-auto-repay.
+   631→        sell uses market order (sz=base); buy uses IOC limit order (px with 1% buffer), because
+   632→        MARGIN market buy has ambiguous sz unit and tgtCcy only applies to SPOT market orders.
+   633→        """
+   634→        cfg = self._get_account_config()
+   635→        acct_lv = str(cfg.get("acctLv", ""))
+   636→        se = side_effect.lower()
+   637→        if se and acct_lv in ("3", "4"):
+   638→            self._ensure_margin_auto_flags(side_effect)
+   639→
+   640→        client_oid = f"qmgn{int(time.time())}{random.randint(0, 9999)}"
+   641→        sz = f"{amount_base:.{quantity_precision}f}".rstrip("0").rstrip(".")
+   642→        body: dict[str, Any] = {
+   643→            "instId": pair,
+   644→            "tdMode": "cross",
+   645→            "side": side,
+   646→            "ordType": "market",
+   647→            "sz": sz or f"{amount_base:.{quantity_precision}f}",
+   648→            "clOrdId": client_oid,
+   649→        }
+   650→        if acct_lv == "2":
+   651→            body["ccy"] = self._quote_ccy(pair)
+   652→        if side == "buy":
+   653→            # IOC limit with 1% buffer: precise base quantity control, effectively market execution
+   654→            px_ref = ref_price if ref_price and ref_price > 0 else self.get_ticker(pair)
+   655→            if not px_ref or px_ref <= 0:
+   656→                return False, {
+   657→                    "error": "okx margin buy requires ref_price for IOC limit"
+   658→                }
+   659→            rules = self.fetch_symbol_rules(pair) or {}
+   660→            qp = int(rules.get("quote_precision", 4))
+   661→            body["ordType"] = "ioc"
+   662→            body["px"] = f"{px_ref * 1.01:.{qp}f}"
+   663→            if se == "auto_repay" and acct_lv in ("2", "3"):
+   664→                body["reduceOnly"] = True
+   665→        submit_ts = time.time()
+   666→        try:
+   667→            result = _api_call("POST", "/api/v5/trade/order", body=body)
+   668→            fill_ts = time.time()
+   669→            order_id = result.get("data", [{}])[0].get("ordId", "?")
+   670→            time.sleep(0.3)
+   671→            detail = _api_call(
+   672→                "GET", "/api/v5/trade/order", params={"instId": pair, "ordId": order_id}
+   673→            )
+   674→            od = detail.get("data", [{}])[0]
+   675→            state = str(od.get("state", ""))
+   676→            exec_price = float(od.get("avgPx", 0) or ref_price)
+   677→            fill_sz = float(od.get("accFillSz", 0) or od.get("fillSz", 0) or 0)
+   678→            if state == "filled" and fill_sz <= 0:
+   679→                fill_sz = amount_base
+   680→            if fill_sz <= 0:
+   681→                return False, {
+   682→                    "error": f"okx margin {side} {pair} not filled (state={state or '?'})",
+   683→                    "order_id": order_id,
+   684→                    "order_status": state,
+   685→                }
+   686→            exec_qty = fill_sz
+   687→            exec_quote = exec_qty * exec_price
+   688→            slippage = (
+   689→                round((exec_price - ref_price) / ref_price, 6)
+   690→                if ref_price and exec_price
+   691→                else None
+   692→            )
+   693→            return True, {
+   694→                "order_id": order_id,
+   695→                "exec_price": exec_price,
+   696→                "exec_qty": exec_qty,
+   697→                "exec_quote_usd": exec_quote,
+   698→                "ref_price": ref_price,
+   699→                "slippage": slippage,
+   700→                "submit_ts": round(submit_ts, 3),
+   701→                "fill_ts": round(fill_ts, 3),
+   702→                "latency_ms": round((fill_ts - submit_ts) * 1000),
+   703→                "order_status": state,
+   704→            }
+   705→        except Exception as e:
+   706→            return False, {"error": str(e)}
+   707→
+   708→    def fetch_borrow_rates(self, coins: list[str]) -> dict[str, float]:
+   709→        """Fetch annualized borrow rates (decimal). Public bulk endpoint, rate is daily rate."""
+   710→        rates: dict[str, float] = {c: 0.0 for c in coins}
+   711→        try:
+   712→            data = _api_call("GET", "/api/v5/public/interest-rate-loan-quota")
+   713→            rows = (data.get("data") or [{}])[0].get("basic", [])
+   714→            for item in rows:
+   715→                coin = str(item.get("ccy", "")).upper()
+   716→                if coin in rates:
+   717→                    rates[coin] = float(item.get("rate", 0) or 0) * 365
+   718→        except Exception:
+   719→            pass
+   720→        return rates
+   721→
+   722→    def place_buy(
+   723→        self,
+   724→        pair: str,
+   725→        amount_usdt: float,
+   726→        quote_precision: int = 2,
+   727→        ref_price: float = 0.0,
+   728→    ) -> tuple[bool, dict[str, Any]]:
+   729→        client_oid = f"qbuy{int(time.time())}{random.randint(0, 9999)}"
+   730→        sz = f"{amount_usdt:.{quote_precision}f}"
+   731→        submit_ts = time.time()
+   732→        try:
+   733→            result = _api_call(
+   734→                "POST",
+   735→                "/api/v5/trade/order",
+   736→                body={
+   737→                    "instId": pair,
+   738→                    "tdMode": "cash",
+   739→                    "side": "buy",
+   740→                    "ordType": "market",
+   741→                    "tgtCcy": "quote_ccy",
+   742→                    "sz": sz,
+   743→                    "clOrdId": client_oid,
+   744→                },
+   745→            )
+   746→            fill_ts = time.time()
+   747→            order_id = result.get("data", [{}])[0].get("ordId", "?")
+   748→            time.sleep(0.3)
+   749→            detail = _api_call(
+   750→                "GET", "/api/v5/trade/order", params={"instId": pair, "ordId": order_id}
+   751→            )
+   752→            od = detail.get("data", [{}])[0]
+   753→            exec_price = float(od.get("avgPx", 0) or ref_price)
+   754→            exec_quote = float(od.get("fillCxqFee", od.get("fillSzQuote", sz)))
+   755→            exec_qty = exec_quote / exec_price if exec_price > 0 else 0
+   756→            slippage = (
+   757→                round((exec_price - ref_price) / ref_price, 6)
+   758→                if ref_price and exec_price
+   759→                else None
+   760→            )
+   761→            return True, {
+   762→                "order_id": order_id,
+   763→                "exec_price": exec_price,
+   764→                "exec_qty": exec_qty,
+   765→                "exec_quote_usd": exec_quote,
+   766→                "ref_price": ref_price,
+   767→                "slippage": slippage,
+   768→                "submit_ts": round(submit_ts, 3),
+   769→                "fill_ts": round(fill_ts, 3),
+   770→                "latency_ms": round((fill_ts - submit_ts) * 1000),
+   771→                "order_status": od.get("state", ""),
+   772→            }
+   773→        except Exception as e:
+   774→            return False, {"error": str(e)}
+   775→
+   776→    def place_sell(
+   777→        self,
+   778→        pair: str,
+   779→        amount_base: float,
+   780→        quantity_precision: int = 6,
+   781→        ref_price: float = 0.0,
+   782→    ) -> tuple[bool, dict[str, Any]]:
+   783→        client_oid = f"qsell{int(time.time())}{random.randint(0, 9999)}"
+   784→        sz = f"{amount_base:.{quantity_precision}f}".rstrip("0").rstrip(".")
+   785→        submit_ts = time.time()
+   786→        try:
+   787→            result = _api_call(
+   788→                "POST",
+   789→                "/api/v5/trade/order",
+   790→                body={
+   791→                    "instId": pair,
+   792→                    "tdMode": "cash",
+   793→                    "side": "sell",
+   794→                    "ordType": "market",
+   795→                    "sz": sz,
+   796→                    "clOrdId": client_oid,
+   797→                },
+   798→            )
+   799→            fill_ts = time.time()
+   800→            order_id = result.get("data", [{}])[0].get("ordId", "?")
+   801→            time.sleep(0.3)
+   802→            detail = _api_call(
+   803→                "GET", "/api/v5/trade/order", params={"instId": pair, "ordId": order_id}
+   804→            )
+   805→            od = detail.get("data", [{}])[0]
+   806→            exec_price = float(od.get("avgPx", 0) or ref_price)
+   807→            exec_qty = float(od.get("fillSz", 0) or amount_base)
+   808→            exec_quote = exec_qty * exec_price
+   809→            slippage = (
+   810→                round((exec_price - ref_price) / ref_price, 6)
+   811→                if ref_price and exec_price
+   812→                else None
+   813→            )
+   814→            return True, {
+   815→                "order_id": order_id,
+   816→                "exec_price": exec_price,
+   817→                "exec_qty": exec_qty,
+   818→                "exec_quote_usd": exec_quote,
+   819→                "ref_price": ref_price,
+   820→                "slippage": slippage,
+   821→                "submit_ts": round(submit_ts, 3),
+   822→                "fill_ts": round(fill_ts, 3),
+   823→                "latency_ms": round((fill_ts - submit_ts) * 1000),
+   824→                "order_status": od.get("state", ""),
+   825→            }
+   826→        except Exception as e:
+   827→            return False, {"error": str(e)}
+   828→
+   829→    def query_futures_order_by_client(self, pair: str, client_oid: str) -> dict[str, Any] | None:
+   830→        """Uniform recovery hook (review P1.3): order row by client id."""
+   831→        try:
+   832→            detail = _api_call(
+   833→                "GET",
+   834→                "/api/v5/trade/order",
+   835→                params={"instId": pair, "clOrdId": client_oid},
+   836→            )
+   837→            od = (detail.get("data") or [{}])[0]
+   838→            return od or None
+   839→        except Exception:
+   840→            return None
+   841→
+   842→    def place_futures_order(
+   843→        self,
+   844→        pair: str,
+   845→        side: str,
+   846→        amount_base: float,
+   847→        quantity_precision: int = 3,
+   848→        ref_price: float = 0.0,
+   849→        reduce_only: bool = False,
+   850→        client_oid: str | None = None,
+   851→    ) -> tuple[bool, dict[str, Any]]:
+   852→        """USDT-SWAP market order (one-way, isolated).
+   853→
+   854→        Execution contract (review P0.3):
+   855→          * close orders ALWAYS carry reduceOnly — a stale ledger can never
+   856→            flip the position;
+   857→          * exec_qty/order_status come from the polled order state, never
+   858→            from the submit reply or the request;
+   859→          * nonterminal/unknown order states are returned as FAILURE with
+   860→            order_status="unknown" — the executor resolves them via the
+   861→            positions API instead of assuming a fill.
+   862→        """
+   863→        asset = pair.replace("USDT", "") if pair.endswith("USDT") else pair
+   864→        swap = _swap_inst_id(asset)
+   865→        client_oid = client_oid or f"qfut{int(time.time())}{random.randint(0, 9999)}"
+   866→        sz = f"{amount_base:.{quantity_precision}f}".rstrip("0").rstrip(".")
+   867→        submit_ts = time.time()
+   868→
+   869→        self.initialize_futures_symbol(pair)
+   870→
+   871→        okx_side = "buy" if side in ("open_long", "close_short") else "sell"
+   872→        body: dict[str, Any] = {
+   873→            "instId": swap,
+   874→            "tdMode": "isolated",
+   875→            "side": okx_side,
+   876→            "ordType": "market",
+   877→            "sz": sz,
+   878→            "clOrdId": client_oid,
+   879→        }
+   880→        if reduce_only:
+   881→            body["reduceOnly"] = "true"
+   882→        try:
+   883→            result = _api_call("POST", "/api/v5/trade/order", body=body)
+   884→            order_id = str(result.get("data", [{}])[0].get("ordId", "?"))
+   885→            sdata = result.get("data", [{}])[0]
+   886→            if str(sdata.get("sCode", "0")) != "0":
+   887→                # rejected synchronously — nothing was (necessarily) placed
+   888→                return False, {
+   889→                    "error": f"okx rejected: {sdata.get('sMsg', 'unknown')}",
+   890→                    "order_id": order_id,
+   891→                }
+   892→
+   893→            # Poll the order state until terminal; submit acceptance alone is
+   894→            # not a fill (review P0.3).
+   895→            state = ""
+   896→            exec_price = 0.0
+   897→            fill_sz = 0.0
+   898→            fill_ts = time.time()
+   899→            terminal = {"filled", "canceled", "cancelled"}
+   900→            for _ in range(5):
+   901→                time.sleep(0.3)
+   902→                try:
+   903→                    detail = _api_call(
+   904→                        "GET",
+   905→                        "/api/v5/trade/order",
+   906→                        params={"instId": swap, "ordId": order_id},
+   907→                    )
+   908→                    od = (detail.get("data") or [{}])[0]
+   909→                    state = str(od.get("state", "")).lower()
+   910→                    exec_price = float(od.get("avgPx", 0) or 0)
+   911→                    fill_sz = float(od.get("accFillSz", 0) or 0)
+   912→                    fill_ts = time.time()
+   913→                    if state in terminal or (state == "live" and fill_sz <= 0):
+   914→                        break
+   915→                except Exception:
+   916→                    continue
+   917→
+   918→            detail_out: dict[str, Any] = {
+   919→                "order_id": order_id,
+   920→                "exec_price": exec_price or ref_price,
+   921→                "exec_qty": fill_sz,
+   922→                "exec_quote_usd": fill_sz * (exec_price or ref_price),
+   923→                "ref_price": ref_price,
+   924→                "submit_ts": round(submit_ts, 3),
+   925→                "fill_ts": round(fill_ts, 3),
+   926→                "latency_ms": round((fill_ts - submit_ts) * 1000),
+   927→                "order_status": state or "unknown",
+   928→                "requested_qty": amount_base,
+   929→                "reduce_only": reduce_only,
+   930→            }
+   931→            if state not in terminal:
+   932→                # canceled/cancelled with zero fill, still-live, or unknown —
+   933→                # never claim a fill we did not verify. Surface UNKNOWN as the
+   934→                # order_status so execute_trades maps it to record "unknown"
+   935→                # (the executor resolves it via the positions API).
+   936→                detail_out["order_state_raw"] = state or "unknown"
+   937→                detail_out["order_status"] = "unknown"
+   938→                detail_out["error"] = (
+   939→                    f"okx order not confirmed filled (state={state or 'unknown'})"
+   940→                )
+   941→                return False, detail_out
+   942→            if fill_sz <= 0:
+   943→                detail_out["error"] = f"okx order {state} with zero fill"
+   944→                return False, detail_out
+   945→            slippage = (
+   946→                round((exec_price - ref_price) / ref_price, 6)
+   947→                if ref_price and exec_price
+   948→                else None
+   949→            )
+   950→            detail_out["slippage"] = slippage
+   951→            detail_out["status"] = (
+   952→                "partial" if fill_sz < amount_base * (1 - 1e-6) else "filled"
+   953→            )
+   954→            return True, detail_out
+   955→        except Exception as e:
+   956→            return False, {"error": str(e)}
+   957→
+   958→    def execute_trades(
+   959→        self,
+   960→        trades: list[dict[str, Any]],
+   961→        market: dict[str, dict[str, Any]],
+   962→        dry_run: bool,
+   963→    ) -> list[dict[str, Any]]:
+   964→        results: list[dict[str, Any]] = []
+   965→        for trade in trades:
+   966→            symbol = trade["symbol"]
+   967→            mkt = market.get(symbol, {})
+   968→            pair = str(mkt.get("pair") or _inst_id(symbol, "USDT"))
+   969→            ref_price = float(mkt.get("price", 0))
+   970→            record = dict(trade)
+   971→            record["dry_run"] = dry_run
+   972→            record["ref_price"] = ref_price
+   973→            record["venue"] = self.venue_id
+   974→            if dry_run:
+   975→                record["status"] = "simulated"
+   976→                record["order_id"] = None
+   977→                record["slippage"] = 0.0
+   978→                record["latency_ms"] = 0
+   979→                results.append(record)
+   980→                continue
+   981→            is_margin = str(trade.get("account", "")).lower() == "margin"
+   982→            if trade["type"] in ("buy", "sell") and is_margin:
+   983→                ok, detail = self.place_margin_order(
+   984→                    pair,
+   985→                    trade["type"],
+   986→                    trade["amount_base"],
+   987→                    int(mkt.get("quantity_precision", 6)),
+   988→                    ref_price=ref_price,
+   989→                    side_effect=str(trade.get("side_effect", "")),
+   990→                )
+   991→            elif trade["type"] == "buy":
+   992→                ok, detail = self.place_buy(
+   993→                    pair,
+   994→                    trade["amount_usdt"],
+   995→                    int(mkt.get("quote_precision", 2)),
+   996→                    ref_price=ref_price,
+   997→                )
+   998→            elif trade["type"] == "sell":
+   999→                ok, detail = self.place_sell(
+  1000→                    pair,
+  1001→                    trade["amount_base"],
+  1002→                    int(mkt.get("quantity_precision", 6)),
+  1003→                    ref_price=ref_price,
+  1004→                )
+  1005→            elif trade["type"] in (
+  1006→                "open_short",
+  1007→                "close_long",
+  1008→                "close_short",
+  1009→                "open_long",
+  1010→            ):
+  1011→                ok, detail = self.place_futures_order(
+  1012→                    pair,
+  1013→                    trade["type"],
+  1014→                    trade["amount_base"],
+  1015→                    int(
+  1016→                        trade.get("quantity_precision")
+  1017→                        or mkt.get("quantity_precision", 3)
+  1018→                    ),
+  1019→                    ref_price=ref_price,
+  1020→                    reduce_only=(trade["type"] in ("close_long", "close_short")),
+  1021→                    client_oid=str(trade["client_oid"]) if trade.get("client_oid") else None,
+  1022→                )
+  1023→            else:
+  1024→                ok, detail = False, {"error": f"Unknown trade type {trade['type']}"}
+  1025→            record["status"] = "filled" if ok else "failed"
+  1026→            if ok and detail.get("status") in ("filled", "partial"):
+  1027→                record["status"] = str(detail["status"])
+  1028→            elif not ok and str(detail.get("order_status", "")) == "unknown":
+  1029→                # unconfirmed order state — surface UNKNOWN so the executor
+  1030→                # resolves it via the positions API (review P0.3)
+  1031→                record["status"] = "unknown"
+  1032→            record["requested_qty"] = trade.get("amount_base")
+  1033→            if ok:
+  1034→                record.update(
+  1035→                    {
+  1036→                        "order_id": detail.get("order_id"),
+  1037→                        "exec_price": detail.get("exec_price"),
+  1038→                        "exec_qty": detail.get("exec_qty"),
+  1039→                        "exec_quote_usd": detail.get("exec_quote_usd"),
+  1040→                        "slippage": detail.get("slippage"),
+  1041→                        "latency_ms": detail.get("latency_ms"),
+  1042→                        "submit_ts": detail.get("submit_ts"),
+  1043→                        "fill_ts": detail.get("fill_ts"),
+  1044→                        "order_status": detail.get("order_status"),
+  1045→                        "error": None,
+  1046→                    }
+  1047→                )
+  1048→            else:
+  1049→                record["order_id"] = None
+  1050→                record["error"] = detail.get("error", str(detail))
+  1051→            results.append(record)
+  1052→        return results
+  1053→

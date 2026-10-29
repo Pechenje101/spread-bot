@@ -1,0 +1,733 @@
+     1→"use client";
+     2→
+     3→import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+     4→import { Badge } from "@/components/ui/badge";
+     5→import { Button } from "@/components/ui/button";
+     6→import {
+     7→  AlertDialog,
+     8→  AlertDialogAction,
+     9→  AlertDialogCancel,
+    10→  AlertDialogContent,
+    11→  AlertDialogDescription,
+    12→  AlertDialogFooter,
+    13→  AlertDialogHeader,
+    14→  AlertDialogTitle,
+    15→  AlertDialogTrigger,
+    16→} from "@/components/ui/alert-dialog";
+    17→import { Radio, RefreshCcw, TerminalSquare } from "lucide-react";
+    18→import { toast } from "sonner";
+    19→import { Monitor, type ChartMarker, type ChartPoint } from "./monitor";
+    20→import { ScreenerPanel } from "./screener-panel";
+    21→import { SettingsPanel } from "./settings-panel";
+    22→import { PositionsPanel } from "./positions-panel";
+    23→import { ExportConfigDialog } from "./export-dialog";
+    24→import { ConnectionsDialog } from "./connections-dialog";
+    25→import { liveQuotes, useLiveQuotes } from "@/lib/quotes-ws";
+    26→import { computeEntrySignal, computeExitSignal, decideEntry } from "@/lib/signal";
+    27→import type {
+    28→  PositionRow,
+    29→  StateResponse,
+    30→  SymbolSnapshot,
+    31→  TerminalSettings,
+    32→  TickResponse,
+    33→} from "@/lib/terminal-types";
+    34→
+    35→const DEFAULT_POLL_MS = 3000;
+    36→const MAX_CHART = 400;
+    37→const SCREENER_MAX = 120; // точек истории на монету в скринере
+    38→
+    39→function midOf(b?: { bid: number; ask: number }): number | undefined {
+    40→  return b ? (b.bid + b.ask) / 2 : undefined;
+    41→}
+    42→
+    43→export function Terminal() {
+    44→  const [settings, setSettings] = useState<TerminalSettings | null>(null);
+    45→  const [snapshots, setSnapshots] = useState<SymbolSnapshot[]>([]);
+    46→  const [account, setAccount] = useState<TickResponse["account"] | null>(null);
+    47→  const [openPositions, setOpenPositions] = useState<PositionRow[]>([]);
+    48→  const [closedPositions, setClosedPositions] = useState<PositionRow[]>([]);
+    49→  const [activeSymbol, setActiveSymbol] = useState<string>("");
+    50→  const [chart, setChart] = useState<ChartPoint[]>([]);
+    51→  // истории по ВСЕМ монетам для спарклайнов скринера (сэмплы из БД + живые тики)
+    52→  const [histories, setHistories] = useState<Record<string, ChartPoint[]>>({});
+    53→  const [lastTickMs, setLastTickMs] = useState<number | null>(null);
+    54→  const [busyOpen, setBusyOpen] = useState(false);
+    55→  const [busyClose, setBusyClose] = useState(false);
+    56→  const [busyCloseId, setBusyCloseId] = useState<string | null>(null);
+    57→  const [resetting, setResetting] = useState(false);
+    58→  const [pollMs, setPollMs] = useState(DEFAULT_POLL_MS);
+    59→  const [paused, setPaused] = useState(false);
+    60→
+    61→  // refs for the polling loop
+    62→  const activeSymbolRef = useRef("");
+    63→  const busyRef = useRef(false);
+    64→  const seenActions = useRef<Set<string>>(new Set());
+    65→  const openCountRef = useRef(0);
+    66→
+    67→  activeSymbolRef.current = activeSymbol;
+    68→  openCountRef.current = openPositions.length;
+    69→
+    70→  // ── live WS quotes (quotes-ws mini-service) ──
+    71→  const liveVenues = useMemo(
+    72→    () => (settings ? [settings.venueA, settings.venueB] : []),
+    73→    [settings]
+    74→  );
+    75→  const liveBases = useMemo(
+    76→    () => [...new Set([...(settings?.symbols ?? []), ...openPositions.map((p) => p.symbol)])],
+    77→    [settings, openPositions]
+    78→  );
+    79→  const liveVersion = useLiveQuotes(liveVenues, liveBases);
+    80→
+    81→  // Живой оверлей: сигнал по WS-стаканам (та же математика, что и на сервере),
+    82→  // позиция/action наследуются от последнего серверного тика. Пока WS-стакана
+    83→  // нет (биржа не поддерживается / сервис лежит) — показывается REST-снапшот.
+    84→  const liveOverlay = useMemo(() => {
+    85→    const out: Record<string, SymbolSnapshot> = {};
+    86→    if (!settings) return out;
+    87→    const venueA = settings.venueA;
+    88→    const venueB = settings.venueB;
+    89→    for (const base of liveBases) {
+    90→      const ea = liveQuotes.bookFor(venueA, base);
+    91→      const eb = liveQuotes.bookFor(venueB, base);
+    92→      if (!ea || !eb) continue;
+    93→      const sigFull = computeEntrySignal(ea.book, eb.book, venueA, venueB, {
+    94→        tradeUsd: settings.tradeUsdPerPair,
+    95→        feeA: settings.feeA,
+    96→        feeB: settings.feeB,
+    97→        slippageBufferPct: settings.slippageBufferPct,
+    98→        fundingBufferPct: settings.fundingBufferPct,
+    99→      });
+   100→      if (!sigFull.ok) continue;
+   101→      const prev = snapshots.find((s) => s.symbol === base);
+   102→      const snap: SymbolSnapshot = {
+   103→        symbol: base,
+   104→        ok: true,
+   105→        venueA,
+   106→        venueB,
+   107→        quoteSource: "ws",
+   108→        bookA: { bid: ea.book.bids[0][0], ask: ea.book.asks[0][0] },
+   109→        bookB: { bid: eb.book.bids[0][0], ask: eb.book.asks[0][0] },
+   110→        sig: {
+   111→          longVenue: sigFull.longVenue,
+   112→          shortVenue: sigFull.shortVenue,
+   113→          grossEntrySpreadPct: sigFull.grossEntrySpreadPct,
+   114→          netEdgePct: sigFull.netEdgePct,
+   115→          roundtripFeePct: sigFull.roundtripFeePct,
+   116→          depthShortfall: sigFull.depthShortfall,
+   117→          qtyBaseTarget: sigFull.qtyBaseTarget,
+   118→          longEntryPrice: sigFull.longEntryPrice,
+   119→          shortEntryPrice: sigFull.shortEntryPrice,
+   120→          longWorstPrice: sigFull.longWorstPrice,
+   121→          shortWorstPrice: sigFull.shortWorstPrice,
+   122→        },
+   123→        entry: decideEntry(sigFull, settings.entryThresholdPct),
+   124→        position: prev?.position,
+   125→        action: prev?.action,
+   126→      };
+   127→      // живой выход/PnL по открытой позиции (та же математика, что в tick())
+   128→      const row = openPositions.find(
+   129→        (p) =>
+   130→          p.symbol === base &&
+   131→          ((p.venueLong === venueA && p.venueShort === venueB) ||
+   132→            (p.venueLong === venueB && p.venueShort === venueA))
+   133→      );
+   134→      if (row) {
+   135→        const bookLong = row.venueLong === venueA ? ea.book : eb.book;
+   136→        const bookShort = row.venueLong === venueA ? eb.book : ea.book;
+   137→        const exit = computeExitSignal(
+   138→          { qtyBase: row.qtyBase, entrySpreadPct: row.entrySpreadPct },
+   139→          bookLong,
+   140→          bookShort
+   141→        );
+   142→        if (exit.ok) {
+   143→          const feeLong = ((row.venueLong === venueA ? settings.feeA : settings.feeB) || 0) / 100;
+   144→          const feeShort = ((row.venueShort === venueA ? settings.feeA : settings.feeB) || 0) / 100;
+   145→          const feesClose =
+   146→            row.qtyBase * exit.longExitPrice * feeLong +
+   147→            row.qtyBase * exit.shortExitPrice * feeShort;
+   148→          const unrl =
+   149→            row.qtyBase * (exit.longExitPrice - row.entryLongPrice) +
+   150→            row.qtyBase * (row.entryShortPrice - exit.shortExitPrice) -
+   151→            row.feesOpenUsd -
+   152→            feesClose;
+   153→          const holdMinutes = (Date.now() - new Date(row.openedAt).getTime()) / 60000;
+   154→          // Stop-loss по исполняемому EXIT-спреду позиции (паритет с engine.ts):
+   155→          // входной сигнал новой сделки — не то же самое, что цена закрытия позиции.
+   156→          const stopHit =
+   157→            settings.stopLossWidenPct > 0 &&
+   158→            exit.exitSpreadPct >= row.entrySpreadPct + settings.stopLossWidenPct;
+   159→          const holdHit = settings.maxHoldMinutes > 0 && holdMinutes >= settings.maxHoldMinutes;
+   160→          const exitNow = exit.exitSpreadPct <= settings.exitThresholdPct;
+   161→          // PnL% от залога позиции с её плечом (паритет с engine.tick)
+   162→          const posMargin = Math.max(1e-9, (2 * row.tradeUsd) / Math.max(1, row.leverage || 1));
+   163→          snap.position = {
+   164→            id: row.id,
+   165→            openedAt: row.openedAt,
+   166→            holdMinutes: Math.round(holdMinutes * 10) / 10,
+   167→            entrySpreadPct: row.entrySpreadPct,
+   168→            entryNetEdgePct: row.entryNetEdgePct,
+   169→            unrealizedPnlUsd: unrl,
+   170→            unrealizedPct: Math.round((unrl / posMargin) * 1e6) / 1e6,
+   171→            exitSpreadPct: exit.exitSpreadPct,
+   172→            exit: exitNow || stopHit || holdHit,
+   173→            longExitPrice: exit.longExitPrice,
+   174→            shortExitPrice: exit.shortExitPrice,
+   175→          };
+   176→        }
+   177→      }
+   178→      out[base] = snap;
+   179→    }
+   180→    return out;
+   181→  }, [liveVersion, settings, snapshots, openPositions, liveBases]);
+   182→
+   183→  // возраст котировок активной пары (для бейджа WS в мониторе)
+   184→  const wsFeedAgeMs = useMemo(() => {
+   185→    const sym = activeSymbol || liveBases[0];
+   186→    if (!settings || !sym) return null;
+   187→    const ea = liveQuotes.bookFor(settings.venueA, sym);
+   188→    const eb = liveQuotes.bookFor(settings.venueB, sym);
+   189→    if (!ea || !eb) return null;
+   190→    const now = Date.now();
+   191→    return Math.max(now - ea.localMs, now - eb.localMs);
+   192→  }, [liveVersion, settings, activeSymbol, liveBases]);
+   193→
+   194→  // ── initial state load ──
+   195→  const loadState = useCallback(async (selectFirst = false) => {
+   196→    try {
+   197→      // запрашиваем сэмплы ИМЕННО активной монеты (без параметра сервер отдаёт первую из списка)
+   198→      const sym = activeSymbolRef.current;
+   199→      const res = await fetch(`/api/state${sym ? `?symbol=${encodeURIComponent(sym)}` : ""}`);
+   200→      if (!res.ok) throw new Error("state failed");
+   201→      const j = (await res.json()) as StateResponse;
+   202→      setSettings(j.settings);
+   203→      setAccount(j.account);
+   204→      setOpenPositions(j.openPositions);
+   205→      setClosedPositions(j.closedPositions);
+   206→      if (selectFirst && !activeSymbolRef.current && j.symbols.length) {
+   207→        setActiveSymbol(j.symbols[0]);
+   208→      }
+   209→      // подсадка истории: активный график — только когда он пуст (после загрузки/сброса);
+   210→      // истории скринера обновляются по всем монетам из сэмплов БД
+   211→      const pts: ChartPoint[] = j.samples
+   212→        .filter((s) => s.symbol === (sym || j.symbols[0]))
+   213→        .map((s) => ({
+   214→          t: new Date(s.createdAt).getTime(),
+   215→          gross: s.entrySpreadPct,
+   216→          net: s.netEdgePct,
+   217→          pxA: s.midA ?? undefined,
+   218→          pxB: s.midB ?? undefined,
+   219→        }));
+   220→      if (pts.length) setChart((prev) => (prev.length ? prev : pts.slice(-MAX_CHART)));
+   221→      const grouped: Record<string, ChartPoint[]> = {};
+   222→      for (const s of j.samples) {
+   223→        (grouped[s.symbol] ??= []).push({
+   224→          t: new Date(s.createdAt).getTime(),
+   225→          gross: s.entrySpreadPct,
+   226→          net: s.netEdgePct,
+   227→          pxA: s.midA ?? undefined,
+   228→          pxB: s.midB ?? undefined,
+   229→        });
+   230→      }
+   231→      setHistories((prev) => {
+   232→        const next = { ...prev };
+   233→        for (const [k, v] of Object.entries(grouped)) {
+   234→          next[k] = v.slice(-SCREENER_MAX);
+   235→        }
+   236→        return next;
+   237→      });
+   238→      return j;
+   239→    } catch {
+   240→      return null;
+   241→    }
+   242→  }, []);
+   243→
+   244→  useEffect(() => {
+   245→    loadState(true);
+   246→  }, [loadState]);
+   247→
+   248→  // ── переключение рабочей монеты: сброс графика + подсадка истории из БД ──
+   249→  const selectSymbol = useCallback(async (sym: string) => {
+   250→    if (sym === activeSymbolRef.current) return;
+   251→    activeSymbolRef.current = sym;
+   252→    setActiveSymbol(sym);
+   253→    setChart([]);
+   254→    try {
+   255→      const res = await fetch(`/api/state?symbol=${encodeURIComponent(sym)}`);
+   256→      if (!res.ok) return;
+   257→      const j = (await res.json()) as StateResponse;
+   258→      const pts: ChartPoint[] = j.samples
+   259→        .filter((s) => s.symbol === sym)
+   260→        .map((s) => ({
+   261→          t: new Date(s.createdAt).getTime(),
+   262→          gross: s.entrySpreadPct,
+   263→          net: s.netEdgePct,
+   264→          pxA: s.midA ?? undefined,
+   265→          pxB: s.midB ?? undefined,
+   266→        }));
+   267→      if (pts.length) setChart(pts.slice(-MAX_CHART));
+   268→    } catch {
+   269→      /* нет истории — график начнётся со следующего тика */
+   270→    }
+   271→  }, []);
+   272→
+   273→  // ── polling tick ──
+   274→  useEffect(() => {
+   275→    let stopped = false;
+   276→
+   277→    const run = async () => {
+   278→      if (paused || busyRef.current || document.hidden) return;
+   279→      busyRef.current = true;
+   280→      try {
+   281→        const res = await fetch("/api/tick", {
+   282→          method: "POST",
+   283→          headers: { "content-type": "application/json" },
+   284→          body: JSON.stringify({ activeSymbol: activeSymbolRef.current || undefined }),
+   285→        });
+   286→        if (!res.ok) return;
+   287→        const j = (await res.json()) as TickResponse;
+   288→        if (stopped) return;
+   289→        setSettings(j.settings);
+   290→        setSnapshots(j.snapshots);
+   291→        setAccount(j.account);
+   292→        setLastTickMs(j.serverTimeMs);
+   293→
+   294→        // движок сам открыл/закрыл позицию на тике → сразу подтягиваем список
+   295→        // позиций и счёт, не дожидаясь 15-секундного refresh
+   296→        if (j.account.openCount !== openCountRef.current) {
+   297→          openCountRef.current = j.account.openCount;
+   298→          void loadState();
+   299→        }
+   300→
+   301→        // живые точки: активный график + истории скринера по ВСЕМ монетам
+   302→        const sym = activeSymbolRef.current || j.settings.symbols[0];
+   303→        const snap = j.snapshots.find((s) => s.symbol === sym);
+   304→        if (snap?.ok && snap.sig) {
+   305→          setChart((prev) => {
+   306→            const next = [
+   307→              ...prev,
+   308→              {
+   309→                t: j.serverTimeMs,
+   310→                gross: snap.sig!.grossEntrySpreadPct,
+   311→                net: snap.sig!.netEdgePct,
+   312→                pxA: midOf(snap.bookA),
+   313→                pxB: midOf(snap.bookB),
+   314→              },
+   315→            ];
+   316→            return next.slice(-MAX_CHART);
+   317→          });
+   318→        }
+   319→        setHistories((prev) => {
+   320→          let changed = false;
+   321→          const next = { ...prev };
+   322→          for (const s of j.snapshots) {
+   323→            if (!s.ok || !s.sig) continue;
+   324→            const arr = next[s.symbol] ? [...next[s.symbol]] : [];
+   325→            arr.push({
+   326→              t: j.serverTimeMs,
+   327→              gross: s.sig.grossEntrySpreadPct,
+   328→              net: s.sig.netEdgePct,
+   329→              pxA: midOf(s.bookA),
+   330→              pxB: midOf(s.bookB),
+   331→            });
+   332→            next[s.symbol] = arr.slice(-SCREENER_MAX);
+   333→            changed = true;
+   334→          }
+   335→          return changed ? next : prev;
+   336→        });
+   337→
+   338→        // toast engine actions (dedup by text+minute)
+   339→        for (const s of j.snapshots) {
+   340→          if (!s.action) continue;
+   341→          const key = `${s.action}@${Math.floor(Date.now() / 60000)}`;
+   342→          if (seenActions.current.has(key)) continue;
+   343→          seenActions.current.add(key);
+   344→          if (seenActions.current.size > 200) seenActions.current.clear();
+   345→          if (s.action.startsWith("Открыто")) toast.success(`${s.symbol}: ${s.action}`);
+   346→          else if (s.action.startsWith("Закрыто по сигналу")) toast.info(`${s.symbol}: ${s.action}`);
+   347→          else if (s.action.startsWith("Аварийное")) toast.warning(`${s.symbol}: ${s.action}`);
+   348→          else toast.message(`${s.symbol}: ${s.action}`);
+   349→        }
+   350→      } catch {
+   351→        /* network hiccup — next tick will retry */
+   352→      } finally {
+   353→        busyRef.current = false;
+   354→      }
+   355→    };
+   356→
+   357→    run();
+   358→    const id = setInterval(run, pollMs);
+   359→    // refresh positions history every ~15 s alongside the tick loop
+   360→    const stateId = setInterval(() => {
+   361→      if (!paused && !document.hidden) loadState();
+   362→    }, 15000);
+   363→    return () => {
+   364→      stopped = true;
+   365→      clearInterval(id);
+   366→      clearInterval(stateId);
+   367→    };
+   368→  }, [loadState, pollMs, paused]);
+   369→
+   370→  // ── WS-поток: точки графиков ~1 Гц (между серверными тиками) ──
+   371→  const lastWsPush = useRef(0);
+   372→  useEffect(() => {
+   373→    if (!settings || paused || document.hidden) return;
+   374→    const now = Date.now();
+   375→    if (now - lastWsPush.current < 1000) return;
+   376→    lastWsPush.current = now;
+   377→    const sym = activeSymbolRef.current || settings.symbols[0];
+   378→    const o = liveOverlay[sym];
+   379→    if (o?.ok && o.sig) {
+   380→      setChart((prev) =>
+   381→        [
+   382→          ...prev,
+   383→          {
+   384→            t: now,
+   385→            gross: o.sig!.grossEntrySpreadPct,
+   386→            net: o.sig!.netEdgePct,
+   387→            pxA: midOf(o.bookA),
+   388→            pxB: midOf(o.bookB),
+   389→          },
+   390→        ].slice(-MAX_CHART)
+   391→      );
+   392→    }
+   393→    setHistories((prev) => {
+   394→      let changed = false;
+   395→      const next = { ...prev };
+   396→      for (const [base, s] of Object.entries(liveOverlay)) {
+   397→        if (!s.ok || !s.sig) continue;
+   398→        const arr = next[base] ? [...next[base]] : [];
+   399→        arr.push({
+   400→          t: now,
+   401→          gross: s.sig.grossEntrySpreadPct,
+   402→          net: s.sig.netEdgePct,
+   403→          pxA: midOf(s.bookA),
+   404→          pxB: midOf(s.bookB),
+   405→        });
+   406→        next[base] = arr.slice(-SCREENER_MAX);
+   407→        changed = true;
+   408→      }
+   409→      return changed ? next : prev;
+   410→    });
+   411→  }, [liveVersion, liveOverlay, settings, paused]);
+   412→
+   413→  // ── маркеры входа/выхода позиций по активной монете (для графиков) ──
+   414→  const chartMarkers = useMemo<ChartMarker[]>(() => {
+   415→    const sym = activeSymbol;
+   416→    if (!sym) return [];
+   417→    const out: ChartMarker[] = [];
+   418→    for (const p of openPositions) {
+   419→      if (p.symbol === sym) {
+   420→        out.push({ t: new Date(p.openedAt).getTime(), label: "вход", color: "#34d399" });
+   421→      }
+   422→    }
+   423→    for (const p of closedPositions.slice(0, 12)) {
+   424→      if (p.symbol === sym && p.closedAt) {
+   425→        out.push({ t: new Date(p.closedAt).getTime(), label: "выход", color: "#fbbf24" });
+   426→      }
+   427→    }
+   428→    return out.sort((a, b) => a.t - b.t);
+   429→  }, [openPositions, closedPositions, activeSymbol]);
+   430→
+   431→  // ── активную монету убрали из watchlist → переключаемся на первую доступную ──
+   432→  useEffect(() => {
+   433→    if (!settings || !activeSymbol) return;
+   434→    if (!settings.symbols.includes(activeSymbol) && settings.symbols.length) {
+   435→      selectSymbol(settings.symbols[0]);
+   436→    }
+   437→  }, [settings, activeSymbol, selectSymbol]);
+   438→
+   439→  // ── actions ──
+   440→  const openSpread = async (symbol?: string) => {
+   441→    const sym = symbol ?? activeSymbol;
+   442→    setBusyOpen(true);
+   443→    try {
+   444→      const res = await fetch("/api/positions/open", {
+   445→        method: "POST",
+   446→        headers: { "content-type": "application/json" },
+   447→        body: JSON.stringify({ symbol: sym }),
+   448→      });
+   449→      const j = await res.json();
+   450→      if (j.ok) {
+   451→        toast.success(`${sym}: спред открыт (2 ноги, VWAP по стакану)`);
+   452→        if (j.warning) toast.warning(j.warning);
+   453→        void loadState(); // сразу обновить список позиций/счёт, не ждать 15 с
+   454→      } else {
+   455→        toast.error(j.reason ?? "Не удалось открыть");
+   456→      }
+   457→    } catch {
+   458→      toast.error("Сетевая ошибка");
+   459→    } finally {
+   460→      setBusyOpen(false);
+   461→    }
+   462→  };
+   463→
+   464→  const closeSpread = async (positionId?: string, symbol?: string) => {
+   465→    const id = positionId ?? snapshots.find((s) => s.symbol === (symbol ?? activeSymbol))?.position?.id;
+   466→    if (!id) {
+   467→      toast.error("Открытая позиция не найдена");
+   468→      return;
+   469→    }
+   470→    if (positionId) setBusyCloseId(positionId);
+   471→    else setBusyClose(true);
+   472→    try {
+   473→      const res = await fetch("/api/positions/close", {
+   474→        method: "POST",
+   475→        headers: { "content-type": "application/json" },
+   476→        body: JSON.stringify({ id, reason: "manual" }),
+   477→      });
+   478→      const j = await res.json();
+   479→      if (j.ok) {
+   480→        toast.success("Спред закрыт, цикл записан в историю");
+   481→        if (j.warning) toast.warning(j.warning);
+   482→        void loadState(); // сразу убрать позицию из открытых
+   483→      } else {
+   484→        toast.error(j.reason ?? "Не удалось закрыть");
+   485→      }
+   486→    } catch {
+   487→      toast.error("Сетевая ошибка");
+   488→    } finally {
+   489→      setBusyCloseId(null);
+   490→      setBusyClose(false);
+   491→    }
+   492→  };
+   493→
+   494→  // быстрое изменение объёма/плеча из монитора — сохраняется сразу
+   495→  const quickSettings = async (patch: { tradeUsdPerPair?: number; leverage?: number }) => {
+   496→    try {
+   497→      const res = await fetch("/api/settings", {
+   498→        method: "PUT",
+   499→        headers: { "content-type": "application/json" },
+   500→        body: JSON.stringify(patch),
+   501→      });
+   502→      const j = await res.json();
+   503→      if (!res.ok || !j.ok) throw new Error(j.error ?? "не сохранено");
+   504→      setSettings(j.settings);
+   505→      toast.success("Размер/плечо применены");
+   506→    } catch (e) {
+   507→      toast.error(e instanceof Error ? e.message : "Не удалось применить");
+   508→    }
+   509→  };
+   510→
+   511→  const switchMode = async (mode: "demo" | "real") => {
+   512→    try {
+   513→      const res = await fetch("/api/settings", {
+   514→        method: "PUT",
+   515→        headers: { "content-type": "application/json" },
+   516→        body: JSON.stringify({ mode }),
+   517→      });
+   518→      const j = await res.json();
+   519→      if (!res.ok || !j.ok) throw new Error(j.error ?? "switch failed");
+   520→      setSettings((prev) => (prev ? { ...prev, mode } : prev));
+   521→      toast.success(
+   522→        mode === "demo"
+   523→          ? "Демо-режим: бумажная торговля по реальным стаканам"
+   524→          : "Режим real: исполнение передаётся локальному CLI-боту"
+   525→      );
+   526→    } catch {
+   527→      toast.error("Не удалось переключить режим");
+   528→    }
+   529→  };
+   530→
+   531→  const resetDemo = async () => {
+   532→    setResetting(true);
+   533→    try {
+   534→      const res = await fetch("/api/reset", { method: "POST" });
+   535→      const j = await res.json();
+   536→      if (!j.ok) throw new Error(j.error ?? "reset failed");
+   537→      setChart([]);
+   538→      setHistories({});
+   539→      seenActions.current.clear();
+   540→      await loadState();
+   541→      toast.success(
+   542→        `Демо сброшено: удалено ${j.deletedPositions} поз., история стартует с баланса $${fmtBalance(settings?.demoStartingBalanceUsdt ?? 10000)}`
+   543→      );
+   544→    } catch {
+   545→      toast.error("Не удалось сбросить демо");
+   546→    } finally {
+   547→      setResetting(false);
+   548→    }
+   549→  };
+   550→
+   551→  const mode = settings?.mode ?? "demo";
+   552→
+   553→  // merged: живые WS-снапшоты перекрывают REST-снапшоты тика
+   554→  const mergedSnapshots = useMemo(() => {
+   555→    const out: SymbolSnapshot[] = [];
+   556→    const seen = new Set<string>();
+   557→    for (const s of snapshots) {
+   558→      out.push(liveOverlay[s.symbol] ?? s);
+   559→      seen.add(s.symbol);
+   560→    }
+   561→    for (const [base, s] of Object.entries(liveOverlay)) {
+   562→      if (!seen.has(base)) out.push(s);
+   563→    }
+   564→    return out;
+   565→  }, [snapshots, liveOverlay]);
+   566→
+   567→  return (
+   568→    <div className="min-h-screen flex flex-col">
+   569→      {/* ── Header ── */}
+   570→      <header className="sticky top-0 z-40 border-b border-border bg-background/90 backdrop-blur">
+   571→        <div className="mx-auto max-w-[1600px] px-4 py-2.5 flex flex-wrap items-center gap-3">
+   572→          <div className="flex items-center gap-2 min-w-0">
+   573→            <div className="flex h-8 w-8 items-center justify-center rounded-md bg-primary/15 border border-primary/30">
+   574→              <TerminalSquare className="h-4.5 w-4.5 text-primary" />
+   575→            </div>
+   576→            <div className="min-w-0">
+   577→              <h1 className="text-sm font-semibold leading-tight truncate">
+   578→                Spread Arb Terminal
+   579→              </h1>
+   580→              <p className="text-[11px] text-muted-foreground leading-tight">
+   581→                спред-конвергенция перпетуалов · funding-arb
+   582→              </p>
+   583→            </div>
+   584→          </div>
+   585→
+   586→          <div className="flex items-center gap-1 ml-auto order-3 sm:order-none w-full sm:w-auto justify-end">
+   587→            <div className="flex rounded-md border border-border overflow-hidden">
+   588→              <button
+   589→                className={`px-3 py-1.5 text-xs font-medium transition-colors ${
+   590→                  mode === "demo" ? "bg-emerald-500/20 text-emerald-300" : "text-muted-foreground hover:bg-accent"
+   591→                }`}
+   592→                onClick={() => mode !== "demo" && switchMode("demo")}
+   593→              >
+   594→                ДЕМО
+   595→              </button>
+   596→              <button
+   597→                className={`px-3 py-1.5 text-xs font-medium transition-colors ${
+   598→                  mode === "real" ? "bg-rose-500/20 text-rose-300" : "text-muted-foreground hover:bg-accent"
+   599→                }`}
+   600→                onClick={() => mode !== "real" && switchMode("real")}
+   601→              >
+   602→                РЕАЛ
+   603→              </button>
+   604→            </div>
+   605→            <ExportConfigDialog />
+   606→            <ConnectionsDialog settings={settings ?? undefined} mode={mode} />
+   607→            <AlertDialog>
+   608→              <AlertDialogTrigger asChild>
+   609→                <Button variant="outline" size="sm" className="gap-1.5" disabled={resetting}>
+   610→                  {resetting ? null : <RefreshCcw className="h-3.5 w-3.5" />}
+   611→                  Сброс демо
+   612→                </Button>
+   613→              </AlertDialogTrigger>
+   614→              <AlertDialogContent>
+   615→                <AlertDialogHeader>
+   616→                  <AlertDialogTitle>Сбросить демо-счёт?</AlertDialogTitle>
+   617→                  <AlertDialogDescription>
+   618→                    Будут удалены все демо-позиции и история циклов, баланс вернётся к стартовому.
+   619→                    Действие необратимо.
+   620→                  </AlertDialogDescription>
+   621→                </AlertDialogHeader>
+   622→                <AlertDialogFooter>
+   623→                  <AlertDialogCancel>Отмена</AlertDialogCancel>
+   624→                  <AlertDialogAction onClick={resetDemo}>Сбросить</AlertDialogAction>
+   625→                </AlertDialogFooter>
+   626→              </AlertDialogContent>
+   627→            </AlertDialog>
+   628→          </div>
+   629→
+   630→          <div className="flex items-center gap-2 order-2">
+   631→            <Badge
+   632→              className={
+   633→                mode === "demo"
+   634→                  ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/40"
+   635→                  : "bg-rose-500/15 text-rose-300 border border-rose-500/40 pulse-dot"
+   636→              }
+   637→            >
+   638→              <Radio className="h-3 w-3 mr-1" />
+   639→              {mode === "demo" ? "DEMO · виртуальный баланс" : "REAL · через CLI-бота"}
+   640→            </Badge>
+   641→            <Badge variant="outline" className="num">
+   642→              эквити ${account ? fmtBalance(account.equityUsdt) : "—"}
+   643→            </Badge>
+   644→          </div>
+   645→        </div>
+   646→      </header>
+   647→
+   648→      {/* ── Live-mode banner ── */}
+   649→      {mode === "real" ? (
+   650→        <div className="border-b border-rose-500/25 bg-rose-500/10">
+   651→          <p className="mx-auto max-w-[1600px] px-4 py-1.5 text-xs text-rose-200">
+   652→            Режим real: веб-терминал показывает те же сигналы, но ордера не отправляет. Исполнение —
+   653→            локальным CLI-ботом: экспортируйте конфиг (кнопка выше), проверьте ключи бирж (кнопка
+   654→            «Подключения») и запустите{" "}
+   655→            <code className="bg-rose-500/15 px-1 rounded num">python3 scripts/execution/run_spread_convergence.py --config config.json</code>
+   656→            . API-ключи хранятся только на вашей машине.
+   657→          </p>
+   658→        </div>
+   659→      ) : null}
+   660→
+   661→      {/* ── Main grid ── */}
+   662→      <main className="mx-auto w-full max-w-[1600px] flex-1 px-4 py-4">
+   663→        <div className="grid gap-4 lg:grid-cols-[300px_minmax(0,1fr)] 2xl:grid-cols-[300px_minmax(0,1fr)_360px]">
+   664→          <div className="order-2 lg:order-1 min-w-0">
+   665→            <SettingsPanel
+   666→              settings={settings ?? undefined}
+   667→              snapshots={mergedSnapshots}
+   668→              activeSymbol={activeSymbol}
+   669→              onSelectSymbol={selectSymbol}
+   670→              onSaved={() => loadState()}
+   671→            />
+   672→          </div>
+   673→          <div className="order-1 lg:order-2 min-w-0 flex flex-col gap-4">
+   674→            <Monitor
+   675→              snapshot={liveOverlay[activeSymbol] ?? snapshots.find((s) => s.symbol === activeSymbol) ?? snapshots[0]}
+   676→              settings={settings ?? undefined}
+   677→              chart={chart}
+   678→              markers={chartMarkers}
+   679→              busyOpen={busyOpen}
+   680→              busyClose={busyClose}
+   681→              onOpen={() => openSpread()}
+   682→              onClose={() => closeSpread()}
+   683→              lastTickMs={lastTickMs}
+   684→              paused={paused}
+   685→              onTogglePause={() => setPaused((p) => !p)}
+   686→              pollMs={pollMs}
+   687→              onPollMsChange={setPollMs}
+   688→              wsFeedAgeMs={wsFeedAgeMs}
+   689→              onQuickSettings={quickSettings}
+   690→            />
+   691→            <ScreenerPanel
+   692→              settings={settings ?? undefined}
+   693→              snapshots={mergedSnapshots}
+   694→              histories={histories}
+   695→              activeSymbol={activeSymbol}
+   696→              onSelectSymbol={selectSymbol}
+   697→            />
+   698→          </div>
+   699→          <div className="order-3 min-w-0 2xl:block lg:col-span-2 2xl:col-span-1">
+   700→            <PositionsPanel
+   701→              account={account ?? undefined}
+   702→              openPositions={openPositions}
+   703→              closedPositions={closedPositions}
+   704→              snapshots={mergedSnapshots}
+   705→              busyCloseId={busyCloseId}
+   706→              maxOpenPairs={settings?.maxOpenPairs}
+   707→              onClose={(id) => closeSpread(id)}
+   708→              onSelectSymbol={selectSymbol}
+   709→            />
+   710→          </div>
+   711→        </div>
+   712→      </main>
+   713→
+   714→      {/* ── Footer ── */}
+   715→      <footer className="mt-auto border-t border-border">
+   716→        <div className="mx-auto max-w-[1600px] px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
+   717→          <span>
+   718→            Демо: исполнения симулируются по реальным стаканам (VWAP, 50 уровней) с taker-комиссиями.
+   719→            Мониторинг активен, пока открыта вкладка.
+   720→          </span>
+   721→          <span className="num">
+   722→            live-графики · WS-стаканы + tick {Math.round(pollMs / 1000)} с{paused ? " · ПАУЗА" : ""} · book limit 50 · сигналы только по ask/bid, никогда last/mark
+   723→          </span>
+   724→        </div>
+   725→      </footer>
+   726→    </div>
+   727→  );
+   728→}
+   729→
+   730→function fmtBalance(v: number): string {
+   731→  return v.toLocaleString("ru-RU", { maximumFractionDigits: 0 });
+   732→}
+   733→
