@@ -323,3 +323,27 @@ Stage Summary:
 - Все пункты Фазы A ревью закрыты и покрыты тестами: allowlist только aster/bybit/bitget для real-ордеров во ВСЕХ контурах (spread-convergence, legacy pure-futures — полный блок, cash-and-carry — новый гейт); P1.1 ok=False при naked/skewed/unknown; P1.5 Bitget reduceOnly через реальный execute_trades; P1.6 ошибки position API ≠ flat
 - Фаза B в рабочем объёме: durable intent journal с детерминированными client_oid + recovery по старту, межпроцессный лок на symbol, source-of-truth reconciliation (hedged/skewed/naked/flat-self-heal/unverified) в runner и watcher
 - Отложено осознанно (не «фиксы», а следующая фаза ревью): единый OrderResult dataclass и типизированные состояния (B-1/B-7), операционка Фазы C (systemd/healthcheck/metrics), исследовательская Фаза D (walk-forward, out-of-sample, execution-failure simulation) — allowlist уже закрывает практический риск непроверенных адаптеров
+
+---
+Task ID: 13
+Agent: Z.ai (main)
+Task: Второе ревью («Единый технический отчёт по доработке», v3, 2026-10-29) — P0.1/P0.2 + Фаза A: периметр безопасности.
+
+Work Log:
+- Прочитан отчёт полностью (upload/, ~20 стр.). Аудит показал: сигнальный слой, intent journal, локи, reconciliation, None-семантика адаптеров уже на месте (Фазы A/B ревью #1); в новом отчёте критичны P0.1 (обход legacy live) и P0.2 (override), плюс конкретика §5.2/§6.1/§6.4/§7.1
+- P0.1 (обход legacy live): гейты assert_not_real_mode поставлены ВНУТРИ open_pure_futures_pair (до конструирования venue) и close_pure_futures_pair (после резолва dry_run из записи, до сетевых вызовов) — теперь никакой CLI/скрипт/рефакторинг не минует защиту; close_pure_futures_leg НЕ гейтится (им пользуется новый watcher в real mode для emergency close одной ноги)
+- cli/pure_futures_trade.py: --live (open и close) отклоняется до вызова executor'а с exit code 3 и подсказкой перейти на spread-convergence; докстринг переписан (DEMO-ONLY)
+- P0.2 (unsafe override): live_venue_override_enabled() хардненинг — при FARB_ENV=production SystemExit (fail-closed), в dev/staging — CRITICAL-алерт в stderr (once per process); deployment_env() читает FARB_ENV (default development)
+- §6.4 (single-symbol bug): normalize_symbols() в reconcile.py (строка/список/None/mixed-casing → чистый список upper); detect_orphans переведён на него — symbol:"ERAUSDT" больше не итерируется посимвольно (раньше давал ложные orphan-алерты на полностью обеспеченные позиции)
+- §6.1 (лок вокруг reconciliation): reconcile_real_positions берёт per-symbol execution_lock на каждую позицию; LockBusy → finding outcome=reconciliation_busy, skipped, ledger НЕ трогается (не может перезаписать ledger посреди open/close по устаревшему снапшоту); тело вынесено в _reconcile_one() под локом
+- §5.2 (None≠[]): if positions is None → return None добавлен в _verify_leg_qty (spread_convergence_executor), _venue_position_qty (intent_journal), _verify_leg_qty + _leg_qty_from_venue (pure_futures_executor), detect_orphans: rows None → venue пропускается (safe-направление: пропущенный алерт, а не ложное all-clear)
+- §7.1 (grace window): recover_pending_intents переписан на лестницу 0/1/3/10с (RECOVERY_GRACE_LADDER_SEC) — оба проба на каждой попытке; терминальные исходы: ордер найден → filled/partial/failed; позиция есть → position_exists; ордер-запрос авторитетно «нет ордера» → clean; оба проба недоступны всё окно → PENDING + алерт; позиции flat БЕЗ авторитетного order query → resolve manual_review + CRITICAL-алерт (больше нельзя объявить clean по одному flat-ответу positions API)
+- Тесты: +12 (phase A §11: блок прямых open/close, close-demo проходит гейт, CLI --live = 3, override запрещён в production + CRITICAL в dev, normalize_symbols 8 кейсов, orphan на строковом symbol, reconcile busy-skip с нетронутым ledger, None→unknown во всех 4 хелперах; phase B: manual_review после лестницы с проверкой слипов 1/3/10, ретрай после транзиентного сбоя проб)
+- Фикстуры: test_pure_futures_executor.py и test_hyperliquid_integration.py — autouse _legacy_mechanics_guard_off (unit-тесты механики на FakeVenue отключают гейт на уровне фикстуры; сам гейт покрыт тестами phase A)
+- Доки: README_SPREAD_RU.md — новая секция «Периметр безопасности»: таблица контуров (spread-convergence real на allowlist; legacy pure-futures demo-only; cash-and-carry demo-only вне allowlist), политика override, инварианты (гейты внутри executor'ов, intent journal, локи, reconciliation)
+- Start-скрипты (start.sh/start.ps1) проверены — legacy live path в production-запуске отсутствует
+- Прогон: pytest 551 passed (539+12), compileall OK, ESLint 0, next build OK
+
+Stage Summary:
+- Периметр безопасности ревью #2 закрыт: все обходные legacy live-входы заблокированы на уровне executor'а (launcher/CLI/прямой вызов), override выгнан из production с критическим алертом, reconciliation сериализован с order lifecycle одним локом, None никогда не превращается в verified flat (5 хелперов), строковый single-symbol конфиг больше не ядовит, recovery не объявляет clean без order-level доказательства
+- Осознанно отложено (крупные фазы отчёта, не «фиксы периметра»): Phase C (OrderResult dataclass + contract tests + testnet-валидация Binance/OKX + DEX order query), Phase D (риск-движок с лимитами notional/loss/latency + circuit breakers + kill switch CLI), Phase E (SQLite/PostgreSQL persistence + event sourcing + метрики), Phase F (shadow mode, walk-forward, execution-failure simulation) — рекомендованный отчётом порядок: micro-live только после этих фаз
