@@ -1,0 +1,20 @@
+# systemd timer + service — periodic deployment healthcheck (report §13).
+#
+# Install:
+#   cp deploy/systemd/farb-healthcheck.{service,timer} /etc/systemd/system/
+#   systemctl daemon-reload && systemctl enable --now farb-healthcheck.timer
+#
+# On UNHEALTHY the service exits 1 and (with OnFailure) triggers
+# farb-alert@healthcheck.service if you create one (e.g. a webhook unit).
+# The probe is offline — it reads journal/ledger/intents/SQLite, never venues.
+
+[Unit]
+Description=Spread bot offline healthcheck
+
+[Service]
+Type=oneshot
+User=__USER__
+WorkingDirectory=__REPO_ROOT__/scripts
+ExecStart=/usr/bin/env python3 __REPO_ROOT__/scripts/deploy/healthcheck.py --config __REPO_ROOT__/templates/config.spread_convergence.json
+# on-unit failure path (optionally wire OnFailure= to your alerting):
+#OnFailure=farb-alert@%n.service

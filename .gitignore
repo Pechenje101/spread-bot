@@ -54,4 +54,10 @@ prompt
 
 server.log
 # Skills directory
-/skills/
+/skills
+/.test-tmp
+
+# runtime SQLite of prisma db push
+prisma/db/
+# platform tool-call artifacts
+tool-results/

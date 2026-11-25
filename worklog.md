@@ -347,3 +347,230 @@ Work Log:
 Stage Summary:
 - Периметр безопасности ревью #2 закрыт: все обходные legacy live-входы заблокированы на уровне executor'а (launcher/CLI/прямой вызов), override выгнан из production с критическим алертом, reconciliation сериализован с order lifecycle одним локом, None никогда не превращается в verified flat (5 хелперов), строковый single-symbol конфиг больше не ядовит, recovery не объявляет clean без order-level доказательства
 - Осознанно отложено (крупные фазы отчёта, не «фиксы периметра»): Phase C (OrderResult dataclass + contract tests + testnet-валидация Binance/OKX + DEX order query), Phase D (риск-движок с лимитами notional/loss/latency + circuit breakers + kill switch CLI), Phase E (SQLite/PostgreSQL persistence + event sourcing + метрики), Phase F (shadow mode, walk-forward, execution-failure simulation) — рекомендованный отчётом порядок: micro-live только после этих фаз
+
+---
+Task ID: 14
+Agent: Z.ai (main)
+Task: Фазы C/D (Единый технический отчёт v3) — реализация восстановлена из утерянной сессии, полный аудит свежим взглядом, устранение находок, хвосты C/D.
+
+Work Log:
+- Контекст предыдущей сессии потерян (чат недоступен), восстановлен из архива workspace + shared-ссылки: реализация Фаз C/D уже была в коде (core/order_result.py, core/risk_engine.py, core/kill_switch.py, cli/botctl.py, интеграции в runner/watcher/executor, 551→607 тестов), но без worklog-записи — эта запись закрывает пробел
+- Release gates перепроверены на распакованном архиве: pytest 607/607, compileall OK, ESLint 0 (после bun install --frozen-lockfile), next build PASS
+- Аудит Фаз C/D свежим взглядом (8 находок, все устранены в этой же задаче):
+  1. HIGH: исходы recovery position_exists/manual_review НЕ блокировали повторный вход по символу (§6.3 пробел): _OPEN_BLOCKED только in-memory, теряется при рестарте; новый position_id → новый client_oid → реальные ордера поверх неразобранной позиции на бирже. Фикс: intent_journal.adverse_intents() (резолвнутые adverse-исходы до операторского подтверждения) + гейт 4b в pre_trade_check (блок входа по символу) + botctl clear-intents (--confirm, [--base]) для операторского сброса + adverse-блокировки в botctl status
+  2. HIGH: unresolved-состояния ledger (naked/skewed/legs_unverified) не блокировали входы в pre_trade_check (§8.1 «отсутствие orphan/naked/skewed» не был enforced, botctl только показывал). Фикс: гейт 2b — ЛЮБОЕ unresolved-состояние блокирует все новые входы (§6.3 «entries blocked by ANY unresolved state»)
+  3. MEDIUM-HIGH: cli/spread_trade.py open шёл МИМО risk engine (включая kill switch) — §13.3 требует «kill switch блокирует entry во всех process paths». Фикс: cmd_open прогоняет pre_trade_check; --force снимает только порог входа, не гейты; докстринг обновлён
+  4. MEDIUM: order-level UNKNOWN (потерянный ответ ордера) не питал брейкер API-ошибок — cycle-level обработчики его никогда не видят (адаптер глотает). Фикс: _exec_with_intent зовёт note_api_error на UNKNOWN и REJECTED (исходниках §8.3)
+  5. LOW-MEDIUM: kill_switch._read был fail-open на нечитаемом/битом файле (молча «не остановлено»). Фикс: FileNotFoundError → не остановлено; прочие ошибки чтения/парсинга → синтетический HALT (fail-closed); halt() идемпотентен по СУЩЕСТВОВАНИЮ файла (реальный halt перезаписывает битый файл); resume не архивирует синтетику; тест переписан
+  6. LOW: margin-проверка executor'а fail-open при ошибке API (документированный trade-off доступности); компенсируется новой опциональной fail-closed пробой движка (п.8)
+  7. LOW: apiErrorWindowSec не был конфигурируемым → добавлен в limits_from_cfg
+  8. INFO: RMW-гонка breaker-state файла (runner+watcher) принята дизайном (~1 запись/мин, недоучёт одной ошибки не критичен при пороге 20); trigger_kill_switch в run_cash_and_carry — несвязанный legacy NAV-unwind (только коллизия имени); DEX-адаптеры без query_futures_order_by_client → recovery уходит в manual_review (safe-направление, задокументировано)
+- Хвосты Фазы D (§8: «notional/margin/loss/latency/slippage limits» — не хватало latency и margin):
+  - latency-лимит: гейт 4c — сигнал старше maxSignalAgeSec (default 15с) отклоняется; runner штампует sig_ts при вычислении сигнала (защита от торговли по протухшему сигналу после длинного скана watchlist); freshness самих котировок остаётся в books_fresh
+  - margin-лимит: гейт 4d — опциональная caller-supplied margin-проба (riskManagement.marginCheck + marginReserveBufferPct, требуемое = trade_usd × (1+reserve) на каждую площадку); движок остаётся офлайн (пробу передаёт runner), ошибка/None/NaN пробы = fail-closed; runner строит пробу лениво с кэшем адаптеров
+  - maxSignalAgeSec/marginCheck/marginReserveBufferPct/apiErrorWindowSec — новые ключи riskManagement с документированными дефолтами
+- Тесты: +6 (unresolved-state блок; adverse-intent блок только своего символа; journal-roundtrip adverse_intents/clear_intent на tmp-журнале, двойной clear = no-op; signal-age fresh/stale/no-ts; margin-проба ok/low/None/NaN/exception/disabled; парсинг новых лимитов) + переписан тест kill-switch на fail-closed семантику. Прогон: pytest 613 passed (607+6), compileall OK
+- Доки: README_SPREAD_RU.md — новая секция «Risk engine и kill switch (Фазы C/D)»: контракт OrderResult (инвариант submit-acceptance ≠ FILLED), полный список гейтов pre_trade_check с ключами конфига, botctl halt/resume/status/clear-intents с семантикой §13.3 и fail-closed чтением
+- Переносимость: e2e_dryrun_final_params.py — захардкоженный путь старой песочницы /home/z/my-project/funding-arb-upstream заменён на ROOT от __file__ (скрипт снова запускается из любого клона репо)
+- Отмечено для Фаз E/F: DEX-адаптеры без order query по client_oid (hyperliquid/edgex/lighter/dydx) — recovery для них ограничен manual_review; §13.2 метрики (signal-to-submit, submit-to-fill, hedge latency и др.) — следующий шаг (Phase E)
+
+Stage Summary:
+- Фазы C/D закрыты полностью (включая acceptance отчёта): каждый entry проходит risk engine (runner И ручной CLI), движок учитывает реальные позиции (fail-closed на нечитаемом ledger + optional margin probe), kill switch блокирует входы во всех process paths и fail-closed на нечитаемом файле, emergency close остаётся доступным (watcher гейт не спрашивает), лимиты notional/margin/loss/latency/slippage + circuit breakers (unknown, API-errors, daily loss, adverse recovery) — всё покрыто тестами (613)
+- Риски «свежего взгляда» устранены до наращивания функционала: §6.3 теперь enforced (unresolved states + adverse recovery outcomes), обход ручного CLI закрыт, брейкер API-ошибок видит потерянные ордера
+- Next: Phase E (SQLite persistence, event journal, §13.2 метрики — botctl status как заготовка дашборда), Phase F (shadow mode, walk-forward 2–4 нед × 3–5 монет с замороженными параметрами, подготовка micro-live); testnet-валидация Binance/OKX требует живых testnet-ключей от оператора
+
+---
+Task ID: 15
+Agent: Z.ai (main)
+Task: Фаза E (SQLite persistence + event journal + метрики) и Фаза F (shadow mode, заморозка параметров, walk-forward, failure simulation, micro-live gates) — отчёт v3.
+
+Work Log:
+- Phase E (§12/§13.1/§13.2, single-host pilot → SQLite по рекомендации отчёта): core/persistence.py — зеркало с таблицами events/intents/orders/positions (WAL, busy_timeout), JSONL остаётся источником истины для recovery; всё best-effort («observability must never break trading»)
+- UNIQUE(client_oid) в таблице intents: дубликат client id физически невозможен; нарушение → IntegrityError перехватывается, первая запись не трогается, событие duplicate_client_oid с existing_intent в аудит (INSERT OR REPLACE молча удалял бы первую строку — найдено тестом и заменено на UPDATE-переходы / INSERT-новых)
+- Хуки событий §13.1: intent_journal (intent_created/submitted_unknown/resolved/cleared), kill_switch (enabled/disabled), executor (orders-строки с sig_ts, rollback_started/verified/failed), reconcile (reconciliation_started/mismatch), detect_orphans (orphan_detected), ledger-примитивы pure_futures_executor (position_opened/updated/closed + upsert позиции)
+- Метрики §13.2 (SQL по зеркалу): partial/unknown ratios, p50/p95 signal→submit (sig_ts через json_extract; CAST AS INTEGER резал дробную секунду — до 1000мс джиттера, найдено тестом и исправлено умножением до каста), submit→fill (exchange_ts − ts), first-leg→hedge (open_short.ts − open_long.ts per position), rollback success ratio, reconciliation mismatch rate, realized net PnL (demo exact / real estimator); botctl metrics — новый дашборд
+- botctl status синкает positions-зеркало (ремонтный путь); conftest._isolated_runtime_state — autouse изоляция ВСЕХ runtime-файлов (killswitch, breaker state, SQLite, intents journal) на tmp для каждого теста: прогон тестов больше не пишет в операторские счётчики (раньше новая note_api_error в executor копила ошибки в реальном risk_state.json и брейкер блокировал входы в соседних тестах — найдено по падению 6 runner-тестов)
+- Phase F (§14/§15/§17): core/param_freeze.py — заморозка spreadConvergence+riskManagement (sha256, цепочка previous_hash при re-freeze); shadow_runner.py — режим «реальные стаканы, ноль ордеров»: виртуальные входы/выходы в отдельный ledger positions.shadow.json, метки книги (MFE/MAE материал), shadow-журнал, события shadow_entry/exit, отказ при отсутствии/несовпадении заморозки (exit 3); cli/shadow_report.py — win rate, net paper PnL, MFE/MAE спреда по меткам, вердикт PASS/WEAK/FAIL; backtest/walk_forward.py — train 60/val 20/OOS 20 поверх существующего run_backtest: грид ТОЛЬКО на train, верификация победителя на validation, финальная статистика на out-of-sample, sharpe decay + вердикт обобщаемости; botctl freeze-params и botctl micro-live-gates (§17 offline-часть: unresolved intents/позиции, заморозка, лимиты, ≥10 закрытий shadow с net PnL>0 и win≥50%; testnet/trade-only/IP — ручной чеклист)
+- tests/e2e_failure_simulation.py — §15.2 сценарии на реальном executor с ScriptVenue: partial first leg → trim rebalance → hedged (trim РЕЖЕТ большую ногу, не увеличивает), timeout после acceptance → abort без hedge + intent PENDING, reject второй ноги → verified rollback, отказ rollback → NAKED, отказ биржи при close → fail-closed unknown (позиция открыта), неаverified close → позиция не считается закрытой. 6/6; fetch_books заглушен (иначе живой стакан bybit делал сценарий недетерминированным)
+- Тесты: +8 (Phase E: schema/events, UNIQUE client_oid, полный lifecycle mirror, латентности/ратио, rollback/reconciliation, net PnL, sync-ремонт зеркала, never-raises; Phase F: freeze roundtrip+chain, отказ без заморозки, shadow entry→exit с PnL-математикой, max_hold close, report MFE/MAE, walk-forward guard+split). Прогон: pytest 627 passed, compileall OK
+- Баг по ходу: shadow_cycle имел дефолт-аргумент ledger_path=SHADOW_LEDGER (захват при определении) — monkeypatch не работал, тесты писали в реальный ledger; переведён на call-time резолв (как _journal_file), загрязнённый runtime-состояние очищен
+
+Stage Summary:
+- Все фазы отчёта v3 (A–F) закрыты в коде: 627 тестов, compileall OK; недоступное offline — честно помечено: testnet-репетиция Binance/OKX и trade-only/IP ключи требуют живых ключей оператора (ручной чеклист в botctl micro-live-gates), micro-live запуск — операторское действие
+- Конвейер валидации готов: freeze → shadow (2–4 нед, 3–5 монет по плану отчёта) → shadow_report → walk_forward на собранных снапшотах → micro-live gates → micro-live; каждый шаг с количественным вердиктом, растяжение размера — только по фактической статистике
+
+---
+Task ID: 16
+Agent: Z.ai (main)
+Task: Продолжение после Фаз E/F — операционка (§13.3 alert, systemd, healthcheck), интеграционная верификация E2E.
+
+Work Log:
+- §13.3 пробел закрыт: `halt` обязан отправлять critical alert — botctl cmd_halt теперь шлёт KILL SWITCH ACTIVE через send_notification (Telegram при настроенных ключах, всегда видимый stderr), dedup-окно гасит повторы идемпотентного halt; тест test_halt_sends_critical_alert
+- Операционка Фазы C (отложенная ещё в Task 12) закрыта: scripts/deploy/ — systemd-юниты farb-spread.service (раннер) / farb-spread-watcher.service (watcher-only) / farb-healthcheck.{service,timer} (проба каждые 2 мин), deploy/README.md с инструкцией и замечанием о keyring/systemd-creds
+- deploy/healthcheck.py — офлайн-проба (без обращений к биржам): свежесть journal (max(interval×3, 90с)), kill switch (ACTIVE виден, не ошибка), unresolved-состояния ledger, pending/adverse intents, SQLite-зеркало; коды 0/1/2 HEALTHY/UNHEALTHY/DEGRADED, --json для мониторинга
+- Баг найден и исправлен: раннер штампует journal в фиксированной UTC+8 БЕЗ суффикса офсета — healthcheck парсил как локальное время, возраст цикла уезжал на 8 часов (отрицательный возраст молча считался здоровым → теперь 0 <= age <= limit и парсинг с явным +8); тесты на все вердикты: healthy/stale/missing/degraded + kill switch active visible
+- Интеграционная верификация: tests/e2e_dryrun_final_params.py прогнан на ЖИВЫХ стаканах (WS aster+bybit, demo, изолированный ledger) — E2E OK: entry scan → risk gate → demo open → convergence close → reopen → pre_funding_close; весь контур Фаз A–F работает end-to-end
+- DEX-адаптеры (hyperliquid/edgex/dydx): подтверждено, что client_oid вообще не передаётся на биржу (у lighter свой timestamp-based client_order_index) — order query по client id для них требует live-API работ с testnet-верификацией, вне offline-скоупа; fail-safe путь (manual_review) задокументирован в intent journal (§7.1)
+- Загрязнение runtime-состояния от тестов/e2e чистится перед архивом (state.db, risk_state.json, e2e-артефакты)
+
+Stage Summary:
+- Все требования отчёта v3, проверяемые offline, закрыты: 633 теста (627+6 deploy), compileall OK, ESLint 0, next build PASS, интеграционный E2E на живых стаканах зелёный
+- Для оператора остаются только живые шаги: testnet-репетиция Binance/OKX (ключи), trade-only ключи + IP-ограничения, заморозка параметров → shadow-период (2–4 нед × 3–5 монет) → walk-forward на собранной истории → botctl micro-live-gates → micro-live
+
+---
+Task ID: 17
+Agent: Z.ai (main)
+Task: Дорожная карта улучшений → реализовано: метрики §13.2 (funding PnL, fee deviation, stale-book rate), три недостающих алерта §13.3, юнит сборщика снапшотов, гейты качества в CI.
+
+Work Log:
+- **core/funding_pnl.py** (нов): оценка funding PnL закрытых позиций по ПУБЛИЧНОЙ истории ставок (bybit /v5/market/funding/history, aster /fapi/v1/fundingRate — без ключей), аппроксимация нотациала по ценам входа (документирована); per settlement: rate×(V_short−V_long); недерживаемые venue'ы собираются в "unsupported", не угадываются; кэш (venue,base) 30 мин; интегрировано в `botctl metrics` (+ --config для quote)
+- **fee deviation** в compute_metrics: фактические комиссии из orders.fee (реальные fill'ы, venue-commissioned) против оценки taker-ставка×нотационал из core/fee_providers; появляется только с реальными fill'ами; `botctl metrics` печатает ratio и ⚠ при >25% превышения
+- **stale-book rate**: счётчик fresh/stale в market/spread_signal.books_fresh (обёртка impl+counter, atomic write в data/book_freshness.json, redirect в conftest); `botctl metrics` печатает долю отказов из-за устаревших стаканов
+- **Алерты §13.3 закрыты до конца**: adverse outcome intent'а теперь пушит уведомление прямо из resolve_intent (position_exists/manual_review → оператор не узнает о блокировке из status); fail-closed synthetic halt в kill_switch._read шлёт "KILL SWITCH FILE UNREADABLE" (стабильное сообщение для dedup); healthcheck UNHEALTHY пушит список проваленных проверок (--no-notify для ручных запусков); таблица «кто и когда пушит» в deploy/README.md
+- Попутная находка ruff: **venues/aster.py не записывал slippage в detail** ордера (считал и терял) — bybit пишет "slippage" в тот же dict; восстановлено (поле нужно и для метрики slippage §13.2)
+- Ещё 7 находок ruff (F841, всё до-задачи): мёртвые переменные в funding_providers/orchestrate_funding/pure_futures_watcher/binance/dydx/test_trading_modes/botctl убраны; ruff check --select E9,F63,F7,F82,F841,B006 = 0 находок
+- **deploy/systemd/farb-snapshot-collector.service**: юнит сбора funding-снапшотов (scan_pure_futures_spreads --watch 5 --venues aster,bybit → data/pure_futures_spreads.jsonl) — данные walk-forward; в README помечен «запускать как можно раньше, история копится только реальным временем»
+- **CI усилен** (.github/workflows/ci.yml): +ruff (E9,F63,F7,F82,F841,B006 — политика нуля находок) и +pytest-cov (coverage core/execution/cli/market, report term-missing); локально проверено: ruff чист, coverage ~52% TOTAL, spread_signal 88%, ws_books 69%
+- README_SPREAD_RU.md: секции «Метрики §13.2» и «Алерты §13.3» с описанием всех источников данных
+
+Stage Summary:
+- Отчёт v3 §13.2/§13.3 закрыты полностью в offline-доступной части: 647 тестов (+14: funding PnL знаки/окно/кэш/unsupported, fee deviation из зеркала, stale-счётчик, 3 алерта, healthcheck push/no-notify/healthy-silent), compileall OK, ruff 0, ESLint OK, next build OK
+- Оператору: запустить farb-snapshot-collector.service на сервере (единственный пункт, который нельзя сделать в коде — время сбора), далее прежний путь: testnet-ключи → заморозка → shadow → walk-forward → micro-live-gates
+
+Task ID: 18
+Agent: Z.ai (main)
+Task: Бэклог улучшений: A1/A3 разобраны по фактам и сняты с обоснованием, A2/B2/B3/B1 реализованы — Telegram-секция в шаблон, coverage-скоуп legacy, maker-вход (§maker) для тонких книг, coverage активного контура до 99%, 800 тестов.
+
+Work Log:
+- A1 (marginCheck в bybit real-ордера) — СНЯТ по фактам: в текущих Bybit V5 /v5/order/create параметра marginCheck НЕТ (сверено с bybit-exchange.github.io/docs/v5/order/create-order: 30+ параметров, marginCheck отсутствует); недокументированный параметр биржа молча проигнорирует = ложная безопасность. Защита маржи уже на движке: Gate 4d (riskManagement.marginCheck + marginReserveBufferPct, fail-closed, тесты test_risk_engine.py). download/readiness_report.md и improvement_backlog.md исправлены
+- A3 (push adverse reconcile findings) — СНЯТ по фактам: reconcile.py сам пушит все adverse-исходы (RECONCILE UNVERIFIED :163, NAKED POSITION :191, SKEWED :210, ORPHAN :297 через core.notify); stdout-печать в цикле раннера — только консольный дубль; второй пуш создал бы дубликаты каждые reconcileIntervalSec
+- A2: templates/config.spread_convergence.json — ключи telegram_bot_token/telegram_chat_id (+инструкция BotFather/getUpdates и пояснение «не влияет на торговлю») — раньше алерты §13.3 молча деградировали до stderr при незаполненных ключах
+- B2: .coveragerc в корне репо (работает при CI-прогоне из корня) — omit для legacy: run_cash_and_carry, cross_venue_executor, delta_neutral_executor (импортируется ТОЛЬКО legacy-C&C — проверено grep'ом), price_oracle; пометки LEGACY в docstring'ах всех четырёх; cross_venue_executor оставлен импортируемым — активные исполнители берут из него CrossVenueResult/_exec_qty/_filled
+- B3 (§maker) venues: bybit place_futures_order(+post_only, +limit_price) — Limit/timeInForce=PostOnly, price_precision из priceFilter.tickSize (добавлена в rules), cancel_futures_order (POST /v5/order/cancel по orderLinkId); aster — LIMIT/timeInForce=GTX (цена из quote_precision rules), cancel_futures_order (DELETE /fapi/v1/order); оба возвращают submit-снапшот БЕЗ fill-wait (покоящийся ордер не терминален)
+- B3 executor: _maker_open_long — intent (детерминированный client_oid, attempt=1) → post-only лимит по лучшему биду СВЕЖЕГО стакана (fetch_books, не сигнального) → опрос до makerTimeoutSec → отмена остатка (retry ×3) → re-read FINAL fill → контрактный результат; хедж-нога тейкером на фактический объём (частичный maker-fill = позиция меньше, это норма); taker-fallback ТОЛЬКО при подтверждённом терминальном статусе maker-ордера — иначе риск двойного ордера (находка в ходе написания тестов); нечитаемый статус/невозможная отмена → UNKNOWN fail-closed → существующий adverse-путь; хук в sequential-open перед taker (parallelLegs не затронут); конфиг makerEntryVenues/makerTimeoutSec (дефолт [] = везде taker, прежнее поведение); README_SPREAD_RU секция «Maker-вход»; 8 тестов test_maker_entry.py: full fill→hedge, partial→remainder cancel, zero→taker attempt=2 (client_oid другой), reject→taker, no-book→taker без maker-ордера, ambiguous-cancel→UNKNOWN+intent submitted_unknown, settings (строка/junk/floor), venue-not-listed→taker
+- B1 (три параллельных агента, только новые тест-файлы): +135 тестов — test_pfw_watch_loop.py 32 (watch_cycle: выходы/стоп-лосс/naked/manual_review/rebalance/mark-price TTL/prefetch; main: --once/--json/режимы/FARB_LIVE-блок), test_sw_loop.py 31 (convergence close/leg health/rebalance под lock/pre-settlement/stop-loss/кооллизии SOLV-SOL/main), test_rsc_loop_cov.py 13 (startup safety pass/периодическая реконсиляция с фейковым монотонным временем/run_once ветки/margin-probe), test_ws_books_cov.py 28 (worker _run на fake connect: subscribe/keepalive/sequence-gap reconnect/backoff/culling по venue-гвам/REST fallback), test_market_small_cov.py 41 (settlement все venue-ветки, parallel_fetch timeout-семантика, futures_depth парсеры URL/лимиты/ctVal/hyperliquid-dydx)
+- Coverage активного контура: pure_futures_watcher 43→99%, spread_watcher 58→99%, run_spread_convergence 61→99%, ws_books 69→99%, futures_depth 58→96%, parallel_fetch 38→93%, settlement_schedule 48→100%, spread_convergence_executor 78→82% (с учётом нового maker-кода); TOTAL 52→65%
+- Баг найден агентом и исправлен: pure_futures_watcher.watch_cycle при rate-fetch-failure возвращался до копирования alerts в cycle_result — «rate_fetch_error» молча терялся из summary и ledger-записи; цикл-результат теперь несёт алерты при раннем return
+- Стабильность: полный suite 3× подряд зелёный (800 passed, 21-24 с), флагманские concurrency-файлы 91 тест × 3 зелёные; ruff (E9,F63,F7,F82,F841,B006) 0 находок; compileall OK
+
+Stage Summary:
+- 800 тестов (+153 к 647), ruff 0, compileall OK; ESLint/next build не затрагивались (webapp без изменений)
+- A-пункты разобраны честно: 2 из 4 оказались ложными предпосылками — исправлены документы, а не код; реальный код: Telegram-шаблон, maker-вход, coverage
+- Для оператора прежний путь + maker: collector на сервере → testnet (теперь и PostOnly/GTX: точности цен, поведение при пересечении книги) → trade-only ключи → freeze-params → shadow → walk-forward → micro-live-gates
+
+Task ID: 19
+Agent: Z.ai (main)
+Task: Аудит «что улучшить ещё» → найден и закрыт реальный пробел recovery × maker: незавершённый (NEW) post-only ордер после краша рантайма оставался ЖИВЫМ на бирже.
+
+Work Log:
+- Пробел: recover_pending_intents по строке NEW/qty=0 шёл в positions-пробу → flat → resolved «clean» — покоящийся maker-ордер оставался на бирже и мог исполниться позже (orphan, обнаружение только на следующем reconcile); строка NEW/qty>0 резолвилась «partial» с висящим остатком
+- Фикс (execution/intent_journal.py): _order_state_from_row — мёртвый ордер (CANCELED/EXPIRED/...) с executedQty>0 теперь venue-confirmed «partial», а не «failed» (fill реален и должен реконцилироваться); в лестнице recovery: строка в WORKING_ORDER_STATUSES (new/pending_new/partially_filled/open/live/working/submitted) → cancel_futures_order best-effort (retry каждую попытку лестницы) → re-probe; ордер, переживший все попытки отмены → manual_review + алерт «LIVE ORDER LEFT AFTER RECOVERY» (никогда «clean»); адаптер без cancel → manual_review с честным detail
+- recover_pending_intents по-прежнему НИКОГДА не шлёт ордера — cancel не является сабмитом; гонка «cancel проиграл fill» безопасна: следующая проба читает терминальное состояние (Filled → filled/partial)
+- Тесты: tests/test_recovery_working_order.py — 4 сценария (cancel-ok zero→failed; cancel-гонка с fill→partial; cancel-fails×4→manual_review+алерт; адаптер без cancel→manual_review)
+- Прогон: 804 passed (+4), ruff 0
+
+Stage Summary:
+- Recovery теперь полон для maker-пути: краш в любом месте maker-ожидания завершается либо терминальной реконсиляцией, либо fail-closed manual_review — живых ордеров после recovery не остаётся
+- Единственный оставшийся для этого пункта live-шаг: убедиться на testnet, что cancel по origClientOrderId/orderLinkId отрабатывает у aster/bybit так, как ожидает лестница
+
+Task ID: 20
+Agent: Z.ai (main)
+Task: Закрыть весь офлайн-скоуп «что ещё улучшить» (P1-список): maker-offset, nag-алерты, botctl doctor, coverage-гейт, добивка покрытия, maker-выход.
+
+Work Log:
+- §maker-offset: makerOffsetBps (clamp 0..50, junk→0) — входной post-only ордер улучшает цену от best bid на N bps, строго ниже best ask, округление ВНИЗ до тика (round-half-even форматирования адаптера не может вытолкнуть на crossing); 4 теста (improve/cap/junk/subtick)
+- §nag: send_notification теперь хранит (ts, normalized_body) — цифры тела схлопываются (age=305s ≡ age=605s), sticky-состояние пушит раз в max(dedup, nag)=30 мин вместо спама каждые 5 мин, ИЗМЕНЁННОЕ тело (эскалация) идёт мгновенно; 2 новых теста, старые обновлены под nag-семантику
+- botctl doctor: предполётник оператора — конфиг-санити (pollInterval/makerTimeout/makerOffsetBps), запись data-dir, presence-only проверка ключей 8 площадок (env + credentials.json, значения НИКОГДА не печатаются), telegram (+--telegram-test), systemd-юниты (SKIP без systemctl), clock-skew (--net, binance serverTime, порог 2с), deploy-healthcheck влит секцией (ok=None→FAIL); exit 1 на FAIL; 4 теста + живой прогон
+- Coverage-гейт: tools/coverage_gate.py — per-module floors (11 активных модулей) + TOTAL≥65, exit 1 при провале; полы зафиксированы по факту измерения
+- Coverage добивка: run_pure_futures_spread 65→86.9 (close-ветка run_once + CLI main + _load_json), strategy_config 73→92.9 (save/load/roundtrip/corrupt/fail-path/_optional_float/allow_mismatch); strategy_lock 75.8 уже ≥75
+- §maker-exit: makerExitVenues/makerExitTimeoutSec (default 15s — короче входа: медленное закрытие держит ВСЮ позицию под рыночным риском); _maker_close_leg — post-only reduce-only закрытие ноги: SELL улучшает ask вниз (строго выше bid), BUY улучшает bid вверх (строго ниже ask), _maker_limit_price с округлением от crossing-стороны; дедлайн→cancel×3→re-read; ПОЛНЫЙ fill → нога закрыта без taker-fee; ЧАСТИЧНЫЙ → остаток taker немедленно (attempt=2, закрытие обязано завершиться — асимметрия с входом); reject/zero/no-book → полный taker-fallback (attempt=2); непонятное состояние после cancel → fail-closed UNKNOWN (никогда taker поверх возможно-живого ордера); интент maker attempt=1 до ордера, mirror reduce_only=True; проводка в обе ноги close_spread_pair (короткая первой); 6 тестов (full/partial/zero/stuck/settings/price)
+- Прогон: 826 passed (+22), ruff 0, coverage gate PASSED (TOTAL 66.2%, executor 83.9 → пол поднят до 83.5)
+
+Stage Summary:
+- Весь офлайн-улучшайзинг из P1-списка закрыт: экономика maker теперь на обеих сторонах сделки (вход И выход), алерты не спамят, у оператора есть doctor и зафиксированные полы покрытия
+- Осталось вне кода (P0, wall-clock): collector на сервере, testnet-репетиция (вход+выход maker, cancel по orderLinkId), trade-only ключи, freeze→shadow→walk-forward→micro-live; P2 (только с живой биржей): DEX client_oid, калибровка fee/slippage по реальным fill'ам, soak ws_books на живых сокетах
+
+Task ID: 21
+Agent: Z.ai (main)
+Task: Ревью всего проекта (веб-терминал + Python-бот) по запросу «что можно/нужно улучшить»; спор «607/607 vs красный CI» разрешён фактами.
+
+Work Log:
+- Факты: CI-конфигов в репо НЕТ; локально: eslint 0, next build OK, tsc src 0 ошибок (22 ошибки — вне src: старая Vue-папка funding-arb-upstream/web, mini-services, examples), Python 829 passed, ruff 0, coverage-гейт PASSED. «607» — цифра старого снапшота
+- Найден и закрыт дефект P1: наборы терминальных статусов maker (вход И выход) не знали bybit "PartiallyFilledCanceled" / bitget "filled_partial" → рутинный частичный maker-fill = fail-closed UNKNOWN-инцидент (интент PENDING, позиция не закрыта, алерт). Фикс: общий _maker_terminal() с нормализацией (lowercase, без разделителей), наборы удалены; +3 теста (в т.ч. регресс: "PartiallyFilled" — РАБОЧИЙ статус, cancel-цикл не должен на нём останавливаться)
+- Найден и закрыт дефект P2 (web): engine.ts fetchLiveBooks принимал пустые стаканы ws-хаба → tick() падал на bids[0][0] до валидации → 500 всего тика. Фикс: пустая сторона = книги нет → REST-фолбэк (паритет с REST-контрактом "empty book"); tsc 0, build OK
+- Мусор: scripts/coverage.json удалён из дерева (генерится гейтом)
+- Ревью остального: список улучшений (auth на API, Caddy XTransformPort-прокси, немониторинг позиции при смене пары бирж, производительность tick, отсутствие тестов веб-части, ignoreBuildErrors, широкие excludes tsconfig, отсутствие CI-пайплайна, мелочи doctor/notify) — сохранён в download/code_review_2026-11-25.md
+- Прогон: 829 passed (+3), ruff 0, build ✓
+
+Stage Summary:
+- Оба компонента реально зелёные; спор о CI снят (CI просто не существует — предложен Actions-пайплайн)
+- Два настоящих дефекта найдены ревью и закрыты с тестами; остальное — приоритизированный бэклог в отчёте
+
+Task ID: 22
+Agent: Z.ai (main)
+Task: «Окей, делай что нужно» — разрешить спор о красном CI и довести рекомендации ревью до фактов.
+
+Work Log:
+- Ключевой факт: у funding-arb-upstream ЕСТЬ свой CI (.github/workflows/ci.yml: job test = ruff+pytest+coverage на ubuntu+windows, job docs-sync). Прошлое утверждение «CI не существует» относилось только к внешнему репо веб-терминала
+- РЕШЕНИЕ СПОРА: CI был ДЕЙСТВИТЕЛЬНО красный. Воспроизвёл шаги CI 1:1 из корня репо: `pytest scripts/tests/` падал на collection — ImportError: No module named 'market' (scripts/tests/conftest.py:20). Причина: conftest импортирует market.spread_signal без настройки sys.path; локально маскировалось тем, что запуск из scripts/ через `python -m pytest` кладёт CWD в sys.path[0]
+- Фикс F4: conftest теперь сам вставляет scripts/ в sys.path (parents[1]) — набор запускается из ЛЮБОГО CWD. Полный CI-прогон из корня: 829 passed, ruff 0
+- Фикс F5: check_docs_sync.sh краснел на mode-битах (распаковка tar/песочница chmod +x даёт дифф «31 files changed, 0 insertions») при идентичном контенте — git -c core.fileMode=false diff; проверено: контент синхронен, exit 0
+- Верифицированы спорные пункты плана: Gate fail-closed (test_risk_engine 25 passed: unreadable/corrupt ledger, signal age, slippage gates), funding-учёт (cross_interval_funding + funding_batch + metrics_funding), maker fill simulation (test_maker_entry/test_maker_exit, 21) — всё зелёное, регрессий нет
+- «cf07796 / wave 6b / _no_live_books» в репо не существуют — мусор сжатого контекста; реальные пункты закрыты выше
+- Отчёт ревью обновлён: code_review_2026-11-25.md (секция 1 переписана: CI есть, красный был, причина+фикс; F4/F5 добавлены в секцию 2)
+
+Stage Summary:
+- CI dispute закрыт фактами: ревьюер был прав (красный), причина найдена и устранена; все 3 CI-шага зелёные локально 1:1 (829 passed из корня, ruff 0, docs-sync in sync)
+- Оба порядка запуска тестов работают (из корня и из scripts/); артефакты в download/ обновлены
+
+Task ID: 23
+Agent: Z.ai (main)
+Task: «что ещё нужно улучшить?» — реализованы оставшиеся P1/P2 веб-терминала из code_review_2026-11-25.md.
+
+Work Log:
+- A (P1 security): токен-гейт терминала. TERMINAL_TOKEN (env, opt-in) → src/middleware.ts защищает ГЛАВНУЮ СТРАНИЦУ (редирект /auth) и ВСЕ /api/* (401), включая tick с auto-trade, reset, settings; /auth (page) + POST /api/auth (timingSafeEqual, HttpOnly cookie farb_term на 30 дней, Secure за https) + DELETE /api/auth (logout). Без TERMINAL_TOKEN — прежний режим localhost. Задокументировано в новом bot/README.md (env-таблица, деплой, предупреждение про Caddy XTransformPort)
+- Свой баг, найденный смоук-тестом: middleware блокировал и /api/auth (замкнутый круг) — исправлено пропуском логин-эндпоинта до проверки cookie
+- B (P1 correctness): позиция при ИЗМЕНЁННОЙ паре бирж в настройках больше не выпадает из мониторинга — контролируется по ПАРЕ ПОЗИЦИИ (fetchBooksAuto по venueLong/venueShort), stop-loss/maxhold/auto-close работают, в snapshot пишется pairNote («контролируется по своей паре» / «стаканы недоступны — мониторинг остановлен»); closePosition принимает opts.books — авто-закрытие в tick больше не качает книги повторно (было 2 сетевых захода на close)
+- C (P1 tests): vitest (dev-dep), «test»: «vitest run»; src/lib/__tests__/signal.test.ts — 15 тестов сигнального слоя (направление long/short, VWAP с точными числами, roundtrip/netEdge арифметика, буфер funding, depth shortfall, гистерезис входа, exit/capture, fail-closed на пустых сторонах). Первые автотесты веб-части
+- D (P2): tsconfig exclude += funding-arb-upstream, mini-services, examples; next.config.ts убран ignoreBuildErrors — сборка теперь ПРОВЕРЯЕТ ТИПЫ; tsc --noEmit: 0 ошибок (было 22 в монорепо-мусоре)
+- E: .github/workflows/web-ci.yml — bun: install → prisma generate → lint → tsc → vitest → build
+- Верификация: tsc 0, eslint 0, vitest 15/15, next build ✓ (страниц 5 — /auth добавлена, типы проверены в сборке); смоук прод-сервера с TERMINAL_TOKEN: 401 без cookie (api) + 307→/auth (страница), 401 неверный токен, 200+cookie логин, state/tick/reset 200 с cookie (tick живой: снапшот ERA, reset удалил сэмпл), /auth 200, logout сбрасывает cookie; найден и закрыт баг гейта /api/auth
+- Заметка окружения: SQLite создан (DATABASE_URL=file:/home/z/my-project/db/custom.db, prisma db push)
+
+Stage Summary:
+- Все P1 веб-терминала из ревью закрыты (auth, мониторинг чужой пары, двойной сетевой заход, ноль тестов); P2 типизации закрыты; CI-workflow добавлен; всё зелёное: 15 vitest + tsc 0 + lint 0 + build + смоук
+- Остались: операторские шаги (P0 wall-clock), Caddy XTransformPort в прод-конфиге, P3-мелочи (doctor multi-unit, notify nag межпроцессный, N+1 в tick)
+
+Task ID: 24
+Agent: Z.ai (main)
+Task: «доделай что ещё можешь» — остаток бэклога ревью: N+1 в tick, §5 Python-мелочи, интеграционный тест engine.
+
+Work Log:
+- N+1 в tick() (web): убраны 2 запроса БД НА СИМВОЛ (findFirst stillOpen + COUNT пар) — счётчик openPairsNow ведётся в памяти от снимка начала тика, авто-закрытие помечает pos.status="closed" и декрементирует, авто-открытие инкрементирует. Межпроцессная гонка не хуже прежней (count+create и так не атомарны)
+- §5 п.9: botctl doctor — systemctl is-enabled теперь по юниту за вызов (списком работает только с systemd v237, на старых zip() смещал статусы)
+- §5 п.10: notify nag-кэш стал МЕЖПРОЦЕССНЫМ: общий lock-фаил (core.file_lock, fcntl/msvcrt) + атомарный JSON в data/notify_cache.json (env FARB_NOTIFY_CACHE), time.time() вместо monotonic; сбой файла молча деградирует на in-process; +2 теста (кросс-процессная дедупликация через файл; деградация при незаписываемом пути), тесты изолированы в tmp через env
+- §5 п.11: scan_aster_hl_candidates.py пишет снапшот в scripts/data/ (конвенция уже есть), артефакт перенесён из scripts/; в кодовой директории данных больше нет
+- Интеграционный тест engine (первое покрытие движка!): src/lib/__tests__/engine.integration.test.ts + vitest.config.ts (alias @) — настоящий SQLite (.test-tmp, prisma db push в beforeAll) + мок quotes-ws (stubGlobal fetch). 2 теста: (1) авто-закрытие stoploss — РОВНО ОДИН сетевой заход на tick (регрессия на двойной fetch), счётчик пар не теряется; (2) позиция при сменённой venueB мониторится по СВОЕЙ паре — exit-спред 0.700701% (по чужой было бы 1.501502%) + пометка «по своей паре» в snapshot
+- Верификация: Python 831 passed (+2 notify) + ruff 0; web: tsc 0, eslint 0, vitest 17/17 (+2 integration), build ✓ (типы проверяются), смоук прод-сервера: auth 200, tick 200 (живой снапшот ERA), state 200
+- .gitignore += /.test-tmp
+
+Stage Summary:
+- Закрыто: N+1 в tick, п.9 (doctor), п.10 (notify межпроцессный), п.11 (data/), интеграционное покрытие engine (2 теста, регрессионная защита обоих фиксов тика)
+- Веб: 17 автотестов (было 0 в начале сессии), движок покрыт интеграционно
+- Осталось только операторское (§6 wall-clock) и Caddy XTransformPort в прод-конфиге
+
+Task ID: 25
+Agent: Z.ai (main)
+Task: «весь актуальный код проекта — на гите»
+
+Work Log:
+- Инспекция: funding-arb-upstream оказался вложенным репо (клон counterfactual5/funding-arb, shallow). Секретов нет (.env отсутствует, только .env.example; regex-скан токенов пуст)
+- funding-arb-upstream: коммит d03399c (291 файл, 23k строк — вся работа задач 1-24), main ff, git fetch --unshallow (полная история upstream + тег v0.1.0), бандл → download/funding-arb-python.bundle
+- bot/: платформенный gitlink funding-arb-upstream @789f268 в индексе блокировал файлы — убран rm --cached; код поглощён как обычные файлы (293); prisma/db/ и tool-results/ в .gitignore; PDF из upload/ восстановлены из HEAD; коммит 8bc16ae (435 файлов, 81k строк), main ff
+- Верификация бандла: «records a complete history», 653 файла, все ключевые пути на месте
+- Внешний репо: коммит 377c92a (gitlink + 2 бандла), main ff
+- gh CLI отсутствует → пуш снаружи; бандл — самодостаточный транспорт (git clone прямо из файла)
+
+Stage Summary:
+- Код проекта полностью под git: python d03399c, bot 8bc16ae, внешний 377c92a; для переноса — spread-bot-full.bundle (17.7 MB, вся история)
+- origin funding-arb-upstream = апстрейм counterfactual5/funding-arb — туда НЕ пушить

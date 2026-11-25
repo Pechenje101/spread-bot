@@ -1,0 +1,12 @@
+# systemd timer — run the healthcheck every 2 minutes.
+
+[Unit]
+Description=Run farb-healthcheck periodically
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=2min
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

@@ -238,8 +238,16 @@ async function fetchLiveBooks(
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const j = (await res.json()) as LiveBooksResponse;
     const out: { a?: Book; b?: Book } = {};
-    const av = j.books?.[`${venues[0]}|${base.toUpperCase()}`];
-    const bv = j.books?.[`${venues[1]}|${base.toUpperCase()}`];
+    // A book with an empty side is NOT a book: tick() dereferences
+    // bids[0]/asks[0] before any signal validation, so an empty array from
+    // the ws hub would crash the whole tick (REST path throws "empty book"
+    // instead — keep the same contract here).
+    const usable = (b: { bids: Level[]; asks: Level[] } | null | undefined) =>
+      b && Array.isArray(b.bids) && Array.isArray(b.asks) && b.bids.length > 0 && b.asks.length > 0
+        ? b
+        : undefined;
+    const av = usable(j.books?.[`${venues[0]}|${base.toUpperCase()}`]);
+    const bv = usable(j.books?.[`${venues[1]}|${base.toUpperCase()}`]);
     if (av) out.a = { bids: av.bids, asks: av.asks };
     if (bv) out.b = { bids: bv.bids, asks: bv.asks };
     return out;
@@ -404,7 +412,8 @@ export async function openPosition(
 
 export async function closePosition(
   positionId: string,
-  reason: "signal" | "manual" | "stoploss" | "maxhold"
+  reason: "signal" | "manual" | "stoploss" | "maxhold",
+  opts: { books?: { a?: Book; b?: Book } } = {}
 ): Promise<ActionResult> {
   return withLock(async () => {
     const s = await getSettings();
@@ -416,7 +425,13 @@ export async function closePosition(
     // Закрываем по ПАРЕ ПОЗИЦИИ, а не по текущим настройкам: пользователь мог
     // сменить venueA/venueB при открытой позиции — чужие стаканы дадут ложный exit.
     const posVenues: [VenueId, VenueId] = [pos.venueLong, pos.venueShort] as [VenueId, VenueId];
-    const { a, b, errors } = await fetchBooksAuto(posVenues, pos.symbol);
+    // Вызывающий (tick) может передать уже загруженные книги той же пары —
+    // иначе авто-закрытие качало бы книги повторно на каждый close
+    const pre = opts.books;
+    const { a, b, errors } =
+      pre?.a && pre?.b
+        ? { a: pre.a, b: pre.b, errors: {} as { a?: string; b?: string } }
+        : await fetchBooksAuto(posVenues, pos.symbol);
     if (!a || !b)
       return {
         ok: false,
@@ -546,6 +561,11 @@ export async function tick(activeSymbol?: string): Promise<TickResult> {
   const openPositions = await db.position.findMany({
     where: { mode: "demo", status: "open" },
   });
+  // Счётчик открытых пар на весь тик: обновляется локально при закрытии/
+  // открытии внутри этого же тика — вместо запроса COUNT на каждый символ
+  // (N+1). Межпроцессную гонку двух одновременных тиков это не защищает,
+  // но и последовательный count+create её не защищал — паритет сохранён.
+  let openPairsNow = openPositions.length;
 
   // сканируем watchlist ПЛЮС монеты открытых позиций: позиция вне ватчлиста
   // (монету убрали из списка) всё равно должна мониториться и закрываться
@@ -605,16 +625,36 @@ export async function tick(activeSymbol?: string): Promise<TickResult> {
 
     // position monitoring (demo mode positions of this symbol)
     const pos = openPositions.find((p) => p.symbol === base);
-    // позиции исполняются на ПАРЕ ИЗ НАСТРОЙКИ: если пару бирж сменили при
-    // открытой позиции, текущие стаканы a/b — ЧУЖИЕ, exit по ним считать нельзя
+    // Позиция исполнялась на СВОЕЙ паре бирж. Если пользователь сменил
+    // venueA/venueB в настройках, текущие стаканы a/b — ЧУЖИЕ: exit по ним
+    // считать нельзя. Раньше такая позиция просто выпадала из мониторинга
+    // (stop-loss/maxhold/auto-close молча не работали) — теперь контролируем
+    // по ПАРЕ ПОЗИЦИИ, как closePosition, с громкой пометкой в snapshot.
     const pairMatched = Boolean(
       pos &&
         ((pos.venueLong === s.venueA && pos.venueShort === s.venueB) ||
           (pos.venueLong === s.venueB && pos.venueShort === s.venueA))
     );
-    if (pos && pairMatched) {
-      const bookLong = pos.venueLong === s.venueA ? a : b;
-      const bookShort = pos.venueLong === s.venueA ? b : a;
+    let bookLong: Book | undefined;
+    let bookShort: Book | undefined;
+    let pairNote = "";
+    if (pos) {
+      if (pairMatched) {
+        bookLong = pos.venueLong === s.venueA ? a : b;
+        bookShort = pos.venueLong === s.venueA ? b : a;
+      } else {
+        const posRes = await fetchBooksAuto(
+          [pos.venueLong as VenueId, pos.venueShort as VenueId],
+          base
+        );
+        bookLong = posRes.a;
+        bookShort = posRes.b;
+        pairNote = bookLong && bookShort
+          ? `Пара бирж в настройках изменена (${s.venueA}/${s.venueB}) — позиция контролируется по своей паре (${pos.venueLong}/${pos.venueShort})`
+          : `Пара бирж в настройках изменена (${s.venueA}/${s.venueB}); стаканы пары позиции (${pos.venueLong}/${pos.venueShort}) недоступны — мониторинг остановлен`;
+      }
+    }
+    if (pos && bookLong && bookShort) {
       const exit = computeExitSignal(
         { qtyBase: pos.qtyBase, entrySpreadPct: pos.entrySpreadPct },
         bookLong,
@@ -653,11 +693,17 @@ export async function tick(activeSymbol?: string): Promise<TickResult> {
           longExitPrice: exit.longExitPrice,
           shortExitPrice: exit.shortExitPrice,
         };
-        // auto-close in demo mode
+        if (pairNote) snap.action = pairNote;
+        // auto-close in demo mode; книги своей пары уже загружены — передаём,
+        // чтобы closePosition не ходил в сеть повторно
         if (s.mode === "demo" && s.autoTrade && (exitNow || stopHit || holdHit)) {
           const why = stopHit ? "stoploss" : holdHit ? "maxhold" : "signal";
-          const res = await closePosition(pos.id, why);
+          const res = await closePosition(pos.id, why, { books: { a: bookLong, b: bookShort } });
           if (res.ok) {
+            // помечаем в памяти: авто-вход ниже и счётчик пар видят свежее
+            // состояние без повторного запроса к БД
+            pos.status = "closed";
+            openPairsNow--;
             snap.action =
               why === "signal"
                 ? `Закрыто по сигналу: спред сошёлся до ${exit.exitSpreadPct.toFixed(3)}%`
@@ -667,18 +713,21 @@ export async function tick(activeSymbol?: string): Promise<TickResult> {
             actions.push(`${base}: ${snap.action}`);
           }
         }
+      } else if (pairNote) {
+        snap.action = pairNote;
       }
+    } else if (pos && pairNote) {
+      snap.action = pairNote;
     }
 
     // auto-open in demo mode (с кулдауном ре-входа после аварийного закрытия:
     // паритет с reentryCooldownSec в CLI-раннере — stateless, из ledger)
-    const stillOpen = await db.position.findFirst({
-      where: { mode: "demo", status: "open", symbol: base },
-    });
+    // stillOpen — из снимка начала тика (авто-закрытие выше пометило
+    // pos.status, а открытые в этом тике позиции есть в массиве): без запроса
+    const stillOpen = pos?.status === "open";
     if (s.mode === "demo" && s.autoTrade && !stillOpen && snap.entry) {
       // глобальный кап пар: если заняты все слоты — молча пропускаем
       // (steady-state, а не событие: сообщение спамило бы каждый тик)
-      const openPairsNow = await db.position.count({ where: { mode: "demo", status: "open" } });
       if (openPairsNow >= s.maxOpenPairs) {
         // no-op: слотов нет
       } else {
@@ -704,6 +753,7 @@ export async function tick(activeSymbol?: string): Promise<TickResult> {
       } else {
         const res = await openPosition(base);
         if (res.ok) {
+          openPairsNow++;
           snap.action = `Открыто по сигналу: net_edge ${sig.netEdgePct.toFixed(3)}% ≥ порога ${s.entryThresholdPct}%`;
           actions.push(`${base}: ${snap.action}`);
         } else if (res.reason) {

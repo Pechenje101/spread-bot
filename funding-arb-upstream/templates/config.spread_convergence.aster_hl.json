@@ -1,0 +1,59 @@
+{
+  "strategy": "spread_convergence",
+  "strategyId": "spread-convergence",
+  "mode": "demo",
+  "_modeNote": "ДВА РЕЖИМА: 'demo' — бумажная торговля (реальные стаканы и цены, симулированные исполнения, виртуальный баланс demoStartingBalanceUsdt, любые суммы и монеты, ключи бирж не нужны); 'real' — реальная торговля (нужны API-ключи обеих бирж, бот проверит их перед стартом). Приоритет переопределений: переменные FARB_MODE / FARB_LIVE / флаги CLI --demo/--live сильнее этого поля. Позиции демо и реала хранятся в разных ledger (positions.demo.json / positions.json) и никогда не смешиваются",
+  "demoStartingBalanceUsdt": 10000.0,
+  "_demoBalanceNote": "стартовый баланс демо-счёта (применяется при первом запуске; изменить после начала — только через CLI: spread_trade.py demo --reset --starting-balance N)",
+  "dry_run": true,
+  "_dryRunNote": "устаревшее поле для совместимости: true=demo, false=real. Используйте поле mode выше — оно главнее, когда задано оба",
+  "cash": "USDT",
+  "spreadConvergence": {
+    "symbols": [
+      "SOLUSDT",
+      "DOGEUSDT",
+      "AAVEUSDT"
+    ],
+    "_symbolsNote": "ВАШ ВЫБОР МОНЕТ: список любых монет для торговли — бот сканирует все за цикл и открывает ту (те), где net_edge прошёл порог, лучшие по edge первыми; каждая монета не более одной открытой пары; всего одновременно не более maxConcurrentPairs. Можно полный тикер или база ('DOODUSDT' или 'DOOD'). Перед добавлением проверяйте монету: python3 scripts/cli/spread_trade.py check-symbol --symbol HYPEUSDT --config <config>. Доступно 157 общих символов aster+hyperliquid; DOOD листингован на hyperliquid, но там НЕ торгуется (0 объёма, пустой стакан). Скан всех символов: scripts/scan_aster_hl_candidates.py. Пустой список [] = используется поле symbol ниже",
+    "symbol": "SOLUSDT",
+    "_symbolNote": "резервная одиночная монета: используется, если symbols пуст",
+    "venues": [
+      "aster",
+      "hyperliquid"
+    ],
+    "_venuesNote": "направление (кто long, кто short) определяется автоматически по ценам; hyperliquid маржится в USDC (см. README_SPREAD_RU.md)",
+    "entryThresholdPct": 0.5,
+    "_entryNote": "ПОРОГ ВХОДА: минимальный net_edge (после комиссий и буферов, %) для открытия. Круг комиссий aster+HL taker-taker = 0.17% (2*(0.04+0.045)); ликвидные монеты почти всегда уже (спред 0-0.1%) — рабочий диапазон порога для неликвидных общих символов 0.8-1.5%",
+    "exitThresholdPct": 0.2,
+    "_exitNote": "ПОРОГ ВЫХОДА: закрывать, когда закрывающий спред сходится до этого значения (%); держите заметно ниже входного (гистерезис)",
+    "tradeUsdPerPair": 1000.0,
+    "maxConcurrentPairs": 1,
+    "_maxPairsNote": "сколько пар может быть открыто одновременно по всему списку symbols; увеличьте, чтобы торговать несколько монет сразу",
+    "takerFeePct": {
+      "aster": 0.04,
+      "hyperliquid": 0.045
+    },
+    "_feesNote": "taker в % на сторону: Aster Crypto General 0.04 (Group B 0.1), Hyperliquid base tier 0.045; под свои уровни меняйте здесь",
+    "slippageBufferPct": 0.0,
+    "fundingBufferPct": 0.0,
+    "_buffersNote": "запасы в %, вычитаются из net_edge на входе; funding-буфер включите при удержании через выплату",
+    "autoDirection": true,
+    "fixedLongVenue": "",
+    "_directionNote": "autoDirection=true: лонг на дешёвой бирже, шорт на дорогой (обе стороны); false = жёсткое закрепление за fixedLongVenue",
+    "maxQuoteAgeSec": 3.0,
+    "bookLimit": 50,
+    "pollIntervalSec": 10,
+    "parallelLegs": false,
+    "_parallelNote": "false = последовательное открытие (нога1 -> подтверждение fill -> нога2), надёжнее",
+    "qtyTolerancePct": 0.1,
+    "rebalanceSkewPct": 1.0,
+    "autoRebalance": true,
+    "watcherCheckLegs": true,
+    "stopLossWidenPct": 0.5,
+    "_stopNote": "0 = выключено (НЕ рекомендуется); >0 — аварийное закрытие при расхождении шире входа на это значение",
+    "maxHoldMinutes": 240,
+    "reentryCooldownSec": 300,
+    "_cooldownNote": "КУЛДАУН РЕ-ВХОДА после аварийного закрытия (stop_loss / max_hold), секунды; 0 = выключено; закрытие по схождению кулдаун не включает",
+    "_holdNote": "0 = без ограничения (НЕ рекомендуется); >0 — принудительное закрытие спустя N минут"
+  }
+}

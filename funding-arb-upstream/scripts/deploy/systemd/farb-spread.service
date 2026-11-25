@@ -1,0 +1,34 @@
+# systemd unit — spread-convergence runner (main loop: exits + entries).
+#
+# Install:
+#   1. Edit the placeholders below (User, /path/to/funding-arb-upstream, config path).
+#   2. cp deploy/systemd/farb-spread.service /etc/systemd/system/
+#      systemctl daemon-reload && systemctl enable --now farb-spread
+#
+# NOTE: the runner already performs exits (watch_once is part of its cycle).
+# Enable farb-spread-watcher.service INSTEAD of this unit only for a
+# watcher-only deployment; do not run both on the same host unless you
+# understand the per-symbol locks (they serialize, but capacity splits).
+# Kill switch applies to BOTH: botctl halt blocks entries everywhere.
+
+[Unit]
+Description=Spread-convergence runner (funding-arb bot)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=__USER__
+WorkingDirectory=__REPO_ROOT__/scripts
+# Optional env (keys may instead live in keyring / systemd-creds / credentials.json
+# — see core/credentials.py; systemd-creds is the recommended systemd path):
+#EnvironmentFile=-/etc/farb/env
+ExecStart=/usr/bin/env python3 __REPO_ROOT__/scripts/execution/run_spread_convergence.py --config __REPO_ROOT__/templates/config.spread_convergence.json --interval 10
+Restart=on-failure
+RestartSec=5
+# The bot is rate-limited by design; a soft kill gives it time to finish a cycle
+TimeoutStopSec=30
+KillSignal=SIGINT
+
+[Install]
+WantedBy=multi-user.target

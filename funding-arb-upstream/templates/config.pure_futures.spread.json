@@ -1,0 +1,40 @@
+{
+  "strategy": "pure_futures_spread",
+  "strategyId": "pure-futures-spread",
+  "dry_run": true,
+  "cash": "USDT",
+  "venue": { "type": "binance" },
+  "pureFuturesArbitrage": {
+    "venues": ["binance", "bitget", "bybit", "okx", "hyperliquid"],
+    "_venuesNote": "perp DEX 'aster' and 'lighter' are also supported (scan + trade)",
+    "maxConcurrentPairs": 3,
+    "tradeUsdPerPair": 500.0,
+    "minSpreadPct": 0.05,
+    "minNetEdgePct": 0.01,
+    "exitThresholdPct": 0.01,
+    "maxMarkSpreadPct": 1.0,
+    "allowSettleMismatch": false,
+    "scanIntervalMinutes": 5,
+    "jsonlFile": "data/pure_futures_spreads.jsonl",
+
+    "feeRates": {},
+    "_feeRatesNote": "optional per-venue taker override (%); omit to fetch per-symbol rates from exchange APIs",
+
+    "watcherCheckLegs": true,
+    "rebalanceSkewPct": 1.0,
+    "autoRebalance": false,
+    "marginAlertDistancePct": 20.0,
+    "maxLossVsFundingMult": 3.0,
+
+    "depthCheckEnabled": true,
+    "depthMaxDevPct": 0.3,
+    "depthMinMultiple": 3.0,
+    "depthCheckFailOpen": false,
+    "_depthNote": "depthCheckFailOpen=false blocks opens when the order book fetch fails (recommended for thin DEX books)",
+
+    "parallelLegs": true,
+    "_parallelLegsNote": "open/close both perp legs concurrently to reduce mark_spread skew",
+
+    "workers": 4
+  }
+}

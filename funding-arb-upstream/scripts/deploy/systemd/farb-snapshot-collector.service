@@ -1,0 +1,32 @@
+# systemd unit — funding-snapshot collector (walk-forward data source).
+#
+# Writes the JSONL funding snapshots that backtest/walk_forward.py and
+# backtest/backtest_pure_futures_spread.py consume (data/pure_futures_spreads.jsonl).
+# START THIS AS EARLY AS POSSIBLE on the target host: history collection is
+# wall-clock bound — every day the collector does not run is a day of missing
+# walk-forward data (§17 acceptance: walk-forward needs collected history).
+#
+# Install:
+#   1. Edit __USER__ / __REPO_ROOT__; adjust --venues to the strategy's pairs.
+#   2. cp deploy/systemd/farb-snapshot-collector.service /etc/systemd/system/
+#      systemctl daemon-reload && systemctl enable --now farb-snapshot-collector
+
+[Unit]
+Description=Spread bot funding-snapshot collector (JSONL for walk-forward)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=__USER__
+WorkingDirectory=__REPO_ROOT__/scripts
+ExecStart=/usr/bin/env python3 __REPO_ROOT__/scripts/cli/scan_pure_futures_spreads.py --watch 5 --venues aster,bybit --jsonl-file data/pure_futures_spreads.jsonl
+Restart=on-failure
+RestartSec=10
+# the scan loop is pure public-API reads — a hard kill mid-write only risks
+# one JSONL line, which the JSONL readers skip
+TimeoutStopSec=20
+KillSignal=SIGINT
+
+[Install]
+WantedBy=multi-user.target

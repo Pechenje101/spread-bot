@@ -1,0 +1,24 @@
+# systemd unit — standalone spread watcher (exits / emergency closes only).
+#
+# Enable INSTEAD of farb-spread.service for a watcher-only deployment.
+# The watcher never opens positions; entries require the runner (or
+# cli/spread_trade.py open, which passes the same risk engine).
+
+[Unit]
+Description=Spread-convergence watcher (exits + leg health, no entries)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=__USER__
+WorkingDirectory=__REPO_ROOT__/scripts
+#EnvironmentFile=-/etc/farb/env
+ExecStart=/usr/bin/env python3 __REPO_ROOT__/scripts/execution/spread_watcher.py --config __REPO_ROOT__/templates/config.spread_convergence.json --interval 10
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillSignal=SIGINT
+
+[Install]
+WantedBy=multi-user.target

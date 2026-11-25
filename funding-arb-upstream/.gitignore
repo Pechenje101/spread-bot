@@ -1,0 +1,45 @@
+# Runtime data (paper/live state, journals, backtest output)
+data/
+runs/
+strategy-runs/
+*.jsonl
+
+# Secrets
+.env
+.env.local
+*.pem
+
+# Frontend
+web/node_modules/
+web/dist/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.coverage
+htmlcov/
+
+# OS / editor
+.DS_Store
+*.swp
+.idea/
+.vscode/
+
+# Kline cache (re-fetchable)
+cache/
+*.log
+
+# Scratchpad tests
+sandbox_tests/
+infinite_opt.log
+
+# Config Backups
+*.tmp
+*.bak
+
+# Scratchpad tests
+scratch/
+.pytest_cache/
+.playwright-cli/
