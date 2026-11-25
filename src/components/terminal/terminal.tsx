@@ -16,12 +16,19 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Radio, RefreshCcw, TerminalSquare } from "lucide-react";
 import { toast } from "sonner";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
 import { Monitor, type ChartMarker, type ChartPoint } from "./monitor";
 import { ScreenerPanel } from "./screener-panel";
 import { SettingsPanel } from "./settings-panel";
 import { PositionsPanel } from "./positions-panel";
 import { ExportConfigDialog } from "./export-dialog";
 import { ConnectionsDialog } from "./connections-dialog";
+import { HelpDialog } from "./help-dialog";
 import { liveQuotes, useLiveQuotes } from "@/lib/quotes-ws";
 import { computeEntrySignal, computeExitSignal, decideEntry } from "@/lib/signal";
 import type {
@@ -548,7 +555,7 @@ export function Terminal() {
     }
   };
 
-  const mode = settings?.mode ?? "demo";
+  const mode = (settings?.mode ?? "demo") as "demo" | "real";
 
   // merged: живые WS-снапшоты перекрывают REST-снапшоты тика
   const mergedSnapshots = useMemo(() => {
@@ -584,6 +591,7 @@ export function Terminal() {
           </div>
 
           <div className="flex items-center gap-1 ml-auto order-3 sm:order-none w-full sm:w-auto justify-end">
+            <HelpDialog mode={mode} />
             <div className="flex rounded-md border border-border overflow-hidden">
               <button
                 className={`px-3 py-1.5 text-xs font-medium transition-colors ${
@@ -593,14 +601,40 @@ export function Terminal() {
               >
                 ДЕМО
               </button>
-              <button
-                className={`px-3 py-1.5 text-xs font-medium transition-colors ${
-                  mode === "real" ? "bg-rose-500/20 text-rose-300" : "text-muted-foreground hover:bg-accent"
-                }`}
-                onClick={() => mode !== "real" && switchMode("real")}
-              >
-                РЕАЛ
-              </button>
+              {mode === "real" ? (
+                <button
+                  className="px-3 py-1.5 text-xs font-medium bg-rose-500/20 text-rose-300"
+                  aria-current="true"
+                >
+                  РЕАЛ
+                </button>
+              ) : (
+                <AlertDialog>
+                  <AlertDialogTrigger asChild>
+                    <button className="px-3 py-1.5 text-xs font-medium text-muted-foreground hover:bg-accent transition-colors">
+                      РЕАЛ
+                    </button>
+                  </AlertDialogTrigger>
+                  <AlertDialogContent>
+                    <AlertDialogHeader>
+                      <AlertDialogTitle>Переключиться в режим РЕАЛ?</AlertDialogTitle>
+                      <AlertDialogDescription>
+                        Веб-терминал продолжит показывать те же сигналы, но сам ордера не
+                        отправляет — исполнение выполняет локальный CLI-бот на вашей машине.
+                        Пока бот не запущен с вашими ключами, деньги не задействованы. Для
+                        запуска: экспортируйте конфиг (кнопка «Конфиг для CLI-бота»), проверьте
+                        ключи бирж («Подключения») и следуйте команде из баннера вверху.
+                      </AlertDialogDescription>
+                    </AlertDialogHeader>
+                    <AlertDialogFooter>
+                      <AlertDialogCancel>Остаться в демо</AlertDialogCancel>
+                      <AlertDialogAction onClick={() => switchMode("real")}>
+                        Перейти в РЕАЛ
+                      </AlertDialogAction>
+                    </AlertDialogFooter>
+                  </AlertDialogContent>
+                </AlertDialog>
+              )}
             </div>
             <ExportConfigDialog />
             <ConnectionsDialog settings={settings ?? undefined} mode={mode} />
@@ -638,9 +672,19 @@ export function Terminal() {
               <Radio className="h-3 w-3 mr-1" />
               {mode === "demo" ? "DEMO · виртуальный баланс" : "REAL · через CLI-бота"}
             </Badge>
-            <Badge variant="outline" className="num">
-              эквити ${account ? fmtBalance(account.equityUsdt) : "—"}
-            </Badge>
+            <TooltipProvider>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Badge variant="outline" className="num cursor-help">
+                    эквити ${account ? fmtBalance(account.equityUsdt) : "—"}
+                  </Badge>
+                </TooltipTrigger>
+                <TooltipContent side="bottom">
+                  Эквити — полная стоимость счёта: баланс плюс нереализованный PnL открытых
+                  позиций
+                </TooltipContent>
+              </Tooltip>
+            </TooltipProvider>
           </div>
         </div>
       </header>
@@ -715,11 +759,14 @@ export function Terminal() {
       <footer className="mt-auto border-t border-border">
         <div className="mx-auto max-w-[1600px] px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
           <span>
-            Демо: исполнения симулируются по реальным стаканам (VWAP, 50 уровней) с taker-комиссиями.
-            Мониторинг активен, пока открыта вкладка.
+            Демо: сделки симулируются по реальным ценам обеих бирж — с комиссиями и глубиной
+            стакана (VWAP, средняя цена объёма). Обновление каждые {Math.round(pollMs / 1000)} с,
+            пока открыта вкладка. Непонятный термин — наведите на подпись со ⓘ; общая справка —
+            кнопка «Как это работает» в шапке.
           </span>
           <span className="num">
-            live-графики · WS-стаканы + tick {Math.round(pollMs / 1000)} с{paused ? " · ПАУЗА" : ""} · book limit 50 · сигналы только по ask/bid, никогда last/mark
+            {paused ? "ПАУЗА · " : ""}сигналы считаются по исполняемым ценам ask/bid, а не по
+            last/mark — выгода не завышается
           </span>
         </div>
       </footer>

@@ -34,6 +34,7 @@ import type { SymbolSnapshot, TerminalSettings } from "@/lib/terminal-types";
 import { VENUES, type VenueId } from "@/lib/venues";
 import { fmtPct, fmtPx, fmtQty, fmtTime, fmtUsd } from "@/lib/format";
 import { NumField } from "./num-field";
+import { Hint } from "./hint";
 
 export interface ChartPoint {
   t: number;
@@ -141,6 +142,25 @@ export function Monitor({
   const canOpen = Boolean(snapshot?.ok && sig && !pos && settings?.mode === "demo");
   const canClose = Boolean(pos && settings?.mode === "demo");
 
+  // «Итог простыми словами»: одна фраза, объясняющая текущее состояние и что делать
+  let plainStatus: string | null = null;
+  let plainDot = "bg-muted-foreground/50";
+  if (snapshot?.ok && sig) {
+    if (pos?.exit) {
+      plainStatus =
+        "Условие выхода достигнуто — закройте спред и заберите результат (при включённой авто-торговле бот закроет сам).";
+      plainDot = "bg-amber-400";
+    } else if (pos) {
+      plainStatus = `Позиция в рынке: вход был при расхождении ${fmtPct(pos.entrySpreadPct)}. Прибыль зафиксируется, когда оно сузится до ${settings?.exitThresholdPct ?? "—"}%.`;
+      plainDot = "bg-violet-400";
+    } else if (snapshot.entry) {
+      plainStatus = `Открывать спред сейчас выгодно: чистая выгода ${fmtPct(net)} не ниже порога ${settings?.entryThresholdPct ?? "—"}%.`;
+      plainDot = "bg-emerald-400";
+    } else {
+      plainStatus = `Вход пока невыгоден: чистая выгода ${fmtPct(net)} ниже порога ${settings?.entryThresholdPct ?? "—"}% — ждём, пока цены сильнее разойдутся.`;
+    }
+  }
+
   const longIsA = sig ? sig.longVenue === "a" : true;
   const longVenueId = longIsA ? snapshot?.venueA : snapshot?.venueB;
   const shortVenueId = longIsA ? snapshot?.venueB : snapshot?.venueA;
@@ -241,8 +261,17 @@ export function Monitor({
             </div>
           ) : (
             <div className="grid gap-4 sm:grid-cols-3">
+              {plainStatus ? (
+                <p className="sm:col-span-3 text-xs text-muted-foreground bg-muted/40 border border-border rounded-md px-2.5 py-1.5 leading-relaxed">
+                  <span className={`mr-1.5 inline-block h-1.5 w-1.5 rounded-full align-middle ${plainDot}`} />
+                  {plainStatus}
+                </p>
+              ) : null}
               <div>
-                <p className="text-xs text-muted-foreground mb-1">Исполняемое расхождение (gross)</p>
+                <p className="text-xs text-muted-foreground mb-1 inline-flex items-center gap-1.5">
+                  Исполняемое расхождение (gross)
+                  <Hint text="На сколько % сейчас разошлись цены бирж: покупка на дешёвой + продажа на дорогой, до вычета комиссий. Считается по ask/bid с учётом глубины стакана (VWAP), поэтому «исполняемое»." />
+                </p>
                 <p className={`num text-4xl font-semibold ${gross >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
                   {fmtPct(gross)}
                 </p>
@@ -252,7 +281,10 @@ export function Monitor({
                 </p>
               </div>
               <div>
-                <p className="text-xs text-muted-foreground mb-1">Net edge (после всех издержек)</p>
+                <p className="text-xs text-muted-foreground mb-1 inline-flex items-center gap-1.5">
+                  Чистая выгода (net edge)
+                  <Hint text="Та же разница цен, но минус все комиссии и запасы (проскальзывание, funding). Именно это число сравнивается с порогом входа: пока ниже — входить не стоит." />
+                </p>
                 <p className={`num text-4xl font-semibold ${net >= (settings?.entryThresholdPct ?? 1e9) ? "text-emerald-400" : net >= 0 ? "text-foreground" : "text-muted-foreground"}`}>
                   {fmtPct(net)}
                 </p>
@@ -263,7 +295,10 @@ export function Monitor({
               <div className="flex flex-col justify-between gap-3">
                 {pos ? (
                   <div>
-                    <p className="text-xs text-muted-foreground mb-1">Нереализованный PnL пары</p>
+                    <p className="text-xs text-muted-foreground mb-1 inline-flex items-center gap-1.5">
+                      Нереализованный PnL пары
+                      <Hint text="Прибыль или убыток открытой позиции, если закрыть обе ноги прямо сейчас по текущим ценам, минус комиссии обеих сделок. Показан и в % от залога позиции." />
+                    </p>
                     <p className={`num text-3xl font-semibold ${pos.unrealizedPnlUsd >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
                       {pos.unrealizedPnlUsd >= 0 ? "+" : ""}
                       {fmtUsd(pos.unrealizedPnlUsd)}{" "}
@@ -275,7 +310,10 @@ export function Monitor({
                   </div>
                 ) : (
                   <div>
-                    <p className="text-xs text-muted-foreground mb-1">Целевой объём пары</p>
+                    <p className="text-xs text-muted-foreground mb-1 inline-flex items-center gap-1.5">
+                      Целевой объём пары
+                      <Hint text="Сколько долларов пойдёт в каждую ногу. «Заполнение» — сколько монет реально влезет по текущей глубине стакана: если глубины не хватает, объём уменьшается." />
+                    </p>
                     <p className="num text-3xl font-semibold">${fmtUsd(settings?.tradeUsdPerPair ?? 0, 0)}</p>
                     <p className="text-xs text-muted-foreground mt-1 num">
                       {sig ? `заполнение: ${fmtQty(sig.qtyBaseTarget)} ${snapshot.symbol}` : ""}
@@ -537,13 +575,17 @@ function LegCard({
           <span className="num text-right">{fmtPx(top?.bid)}</span>
           <span className="text-muted-foreground">Лучший ask</span>
           <span className="num text-right">{fmtPx(top?.ask)}</span>
-          <span className="text-muted-foreground">
+          <span className="text-muted-foreground inline-flex items-center gap-1">
             {isLong ? "VWAP покупки (ask)" : "VWAP продажи (bid)"}
+            <Hint text="Средняя цена, по которой реально заполнится весь объём (учитывает глубину стакана), а не только лучшая цена вверху." />
           </span>
           <span className={`num text-right font-medium ${isLong ? "text-emerald-300" : "text-rose-300"}`}>
             {fmtPx(vwap)}
           </span>
-          <span className="text-muted-foreground">Худший уровень</span>
+          <span className="text-muted-foreground inline-flex items-center gap-1">
+            Худший уровень
+            <Hint text="Цена самого дальнего уровня стакана, который придётся «съесть», чтобы набрать объём. Чем она ближе к лучшей цене — тем глубже рынок и меньше проскальзывание." />
+          </span>
           <span className="num text-right text-muted-foreground">{fmtPx(worst)}</span>
           <span className="text-muted-foreground">Taker-комиссия</span>
           <span className="num text-right">{fee !== undefined ? `${fee}%` : "—"}</span>
@@ -578,8 +620,9 @@ function QuickSizeControls({
           <SlidersHorizontal className="h-3.5 w-3.5 text-muted-foreground" />
           Размер / плечо
         </p>
-        <p className="text-[11px] text-muted-foreground num">
+        <p className="text-[11px] text-muted-foreground num inline-flex items-center gap-1">
           маржа пары ≈ ${fmtUsd(margin, 0)}
+          <Hint text="Деньги, зарезервированные под обе ноги сделки: объём × 2 ÷ плечо. Свободная маржа счёта уменьшается на эту сумму." />
           {posOpen ? " · новая позиция" : ""}
         </p>
       </div>

@@ -132,7 +132,7 @@ function statusOf(snap: SymbolSnapshot | undefined): {
       : { label: "В ПОЗИЦИИ", cls: "text-violet-300", dot: "bg-violet-400" };
   if (snap.entry)
     return { label: "ВХОД", cls: "text-emerald-300", dot: "bg-emerald-400 pulse-dot" };
-  return { label: "ожидание", cls: "text-muted-foreground", dot: "bg-muted-foreground/50" };
+  return { label: "ждём сигнал", cls: "text-muted-foreground", dot: "bg-muted-foreground/50" };
 }
 
 export function ScreenerPanel({

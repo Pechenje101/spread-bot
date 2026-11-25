@@ -9,6 +9,7 @@
 import { useState } from "react";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Hint } from "./hint";
 
 export function NumField({
   label,
@@ -18,6 +19,7 @@ export function NumField({
   hint,
   suffix,
   id,
+  tooltip,
 }: {
   label: string;
   value: number;
@@ -26,6 +28,8 @@ export function NumField({
   hint?: string;
   suffix?: string;
   id: string;
+  /** plain-language пояснение термина (ⓘ рядом с подписью) */
+  tooltip?: string;
 }) {
   const [draft, setDraft] = useState<string | null>(null);
   const text = draft ?? String(value ?? "");
@@ -40,8 +44,9 @@ export function NumField({
   return (
     <div className="space-y-1">
       {label ? (
-        <Label htmlFor={id} className="text-xs text-muted-foreground">
+        <Label htmlFor={id} className="text-xs text-muted-foreground inline-flex items-center gap-1.5">
           {label}
+          {tooltip ? <Hint text={tooltip} /> : null}
         </Label>
       ) : null}
       <div className="relative">

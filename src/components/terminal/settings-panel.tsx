@@ -15,12 +15,14 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
-import { Loader2, Plus, Save, X } from "lucide-react";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
+import { ChevronDown, Loader2, Plus, Save, Settings2, X } from "lucide-react";
 import { toast } from "sonner";
 import type { SymbolSnapshot, TerminalSettings } from "@/lib/terminal-types";
 import { VENUES, VENUE_IDS, type VenueId } from "@/lib/venues";
 import { SymbolsDialog } from "./symbols-dialog";
 import { NumField } from "./num-field";
+import { Hint } from "./hint";
 
 const MAX_SYMBOLS = 8;
 
@@ -163,7 +165,10 @@ export function SettingsPanel({
       {/* ── Watchlist ── */}
       <Card>
         <CardHeader className="pb-2">
-          <CardTitle className="text-sm font-medium">Монеты (watchlist)</CardTitle>
+          <CardTitle className="text-sm font-medium inline-flex items-center gap-1.5">
+            Монеты для наблюдения
+            <Hint text="Список монет, за которыми следит скринер. Клик по монете — показать её в мониторе; цифра рядом — текущая чистая выгода в %." />
+          </CardTitle>
         </CardHeader>
         <CardContent className="space-y-2">
           <div className="flex flex-wrap gap-1.5">
@@ -221,7 +226,10 @@ export function SettingsPanel({
       {/* ── Venues & fees ── */}
       <Card>
         <CardHeader className="pb-2">
-          <CardTitle className="text-sm font-medium">Биржи и комиссии</CardTitle>
+          <CardTitle className="text-sm font-medium inline-flex items-center gap-1.5">
+            Биржи и комиссии
+            <Hint text="Две биржи, между которыми ищется расхождение цен. Какая из них сейчас «дешёвая», а какая «дорогая», терминал определяет сам на каждом обновлении." />
+          </CardTitle>
         </CardHeader>
         <CardContent className="space-y-3">
           <div className="grid grid-cols-2 gap-2">
@@ -229,8 +237,24 @@ export function SettingsPanel({
             {venueSelect("venueB", "Биржа B")}
           </div>
           <div className="grid grid-cols-2 gap-2">
-            <NumField id="feeA" label="Taker A, %" value={draft.feeA} onCommit={(n) => set({ feeA: n })} step="0.005" suffix="%" />
-            <NumField id="feeB" label="Taker B, %" value={draft.feeB} onCommit={(n) => set({ feeB: n })} step="0.005" suffix="%" />
+            <NumField
+              id="feeA"
+              label="Комиссия taker, A"
+              tooltip="Taker — комиссия за немедленное исполнение market-ордером. Обе ноги спреда исполняются как taker, поэтому комиссия платится на входе и на выходе каждой ноги."
+              value={draft.feeA}
+              onCommit={(n) => set({ feeA: n })}
+              step="0.005"
+              suffix="%"
+            />
+            <NumField
+              id="feeB"
+              label="Комиссия taker, B"
+              tooltip="Taker — комиссия за немедленное исполнение market-ордером. Значение по умолчанию подставится при смене биржи — поправьте под свой тариф."
+              value={draft.feeB}
+              onCommit={(n) => set({ feeB: n })}
+              step="0.005"
+              suffix="%"
+            />
           </div>
           <p className="text-[11px] text-muted-foreground">
             Комиссия подставится из дефолта при смене биржи — поправьте под свой уровень аккаунта.
@@ -241,50 +265,156 @@ export function SettingsPanel({
       {/* ── Strategy ── */}
       <Card>
         <CardHeader className="pb-2">
-          <CardTitle className="text-sm font-medium">Стратегия</CardTitle>
+          <CardTitle className="text-sm font-medium inline-flex items-center gap-1.5">
+            Стратегия
+            <Hint text="Правила, по которым бот решает, когда открывать и закрывать спреды. Начните с порогов и объёма — продвинутые настройки редко требуют правки." />
+          </CardTitle>
         </CardHeader>
         <CardContent className="space-y-3">
+          {/* — Основное: влияет на каждую сделку — */}
           <div className="grid grid-cols-2 gap-2">
-            <NumField id="entryThresholdPct" label="Порог входа" value={draft.entryThresholdPct} onCommit={(n) => set({ entryThresholdPct: n })} step="0.05" hint="net_edge ≥ порога" suffix="%" />
-            <NumField id="exitThresholdPct" label="Порог выхода" value={draft.exitThresholdPct} onCommit={(n) => set({ exitThresholdPct: n })} step="0.05" hint="спред сошёлся до…" suffix="%" />
+            <NumField
+              id="entryThresholdPct"
+              label="Входить при выгоде от"
+              tooltip="Минимальная чистая выгода (после комиссий и запасов), при которой открывается спред. Больше порог — реже входы, но каждый вход надёжнее."
+              value={draft.entryThresholdPct}
+              onCommit={(n) => set({ entryThresholdPct: n })}
+              step="0.05"
+              hint="чистая выгода ≥ порога"
+              suffix="%"
+            />
+            <NumField
+              id="exitThresholdPct"
+              label="Закрывать при сужении до"
+              tooltip="Спред закрывается, когда расхождение сузится до этой величины: прибыль фиксируется. Меньше значение — дольше ждём схождения."
+              value={draft.exitThresholdPct}
+              onCommit={(n) => set({ exitThresholdPct: n })}
+              step="0.05"
+              hint="расхождение ≤ порога"
+              suffix="%"
+            />
           </div>
           <div className="grid grid-cols-2 gap-2">
-            <NumField id="tradeUsdPerPair" label="Объём на пару" value={draft.tradeUsdPerPair} onCommit={(n) => set({ tradeUsdPerPair: n })} step="50" hint={`на каждую ногу · маржа ≈ $${marginPerPair.toLocaleString("ru-RU", { maximumFractionDigits: 0 })}`} suffix="$" />
-            <NumField id="leverage" label="Плечо" value={draft.leverage} onCommit={(n) => set({ leverage: n })} step="1" hint="влияет на маржу и PnL% от залога" suffix="x" />
+            <NumField
+              id="tradeUsdPerPair"
+              label="Объём на пару"
+              tooltip="Сколько долларов идёт в каждую ногу спреда. Глубина стакана должна этот объём вместить — иначе он урезается."
+              value={draft.tradeUsdPerPair}
+              onCommit={(n) => set({ tradeUsdPerPair: n })}
+              step="50"
+              hint={`на каждую ногу · маржа ≈ $${marginPerPair.toLocaleString("ru-RU", { maximumFractionDigits: 0 })}`}
+              suffix="$"
+            />
+            <NumField
+              id="leverage"
+              label="Плечо"
+              tooltip="Кредитное плечо на бирже: во столько раз меньше залога требуется. Больше плечо — больше риск ликвидации при движении цен."
+              value={draft.leverage}
+              onCommit={(n) => set({ leverage: n })}
+              step="1"
+              hint="влияет на маржу и PnL% от залога"
+              suffix="x"
+            />
           </div>
           <NumField
             id="maxOpenPairs"
             label="Макс. одновременных пар"
+            tooltip="Сколько спредов разрешено держать открытыми одновременно. Каждый спред занимает одну «пару» слотов и две позиции на биржах."
             value={draft.maxOpenPairs}
             onCommit={(n) => set({ maxOpenPairs: Math.round(n) })}
             step="1"
             hint={`1 пара = лонг + шорт = 2 биржевые позиции → сейчас до ${maxLegs} позиций (по ${draft.maxOpenPairs} монетам)`}
           />
-          <div className="grid grid-cols-2 gap-2">
-            <NumField id="slippageBufferPct" label="Слиппедж-буфер" value={draft.slippageBufferPct} onCommit={(n) => set({ slippageBufferPct: n })} step="0.01" suffix="%" />
-            <NumField id="fundingBufferPct" label="Funding-буфер" value={draft.fundingBufferPct} onCommit={(n) => set({ fundingBufferPct: n })} step="0.01" suffix="%" />
-          </div>
-          <div className="grid grid-cols-2 gap-2">
-            <NumField id="stopLossWidenPct" label="Стоп-лосс (шире входа)" value={draft.stopLossWidenPct} onCommit={(n) => set({ stopLossWidenPct: n })} step="0.1" hint="0 = выкл." suffix="%" />
-            <NumField id="maxHoldMinutes" label="Макс. удержание" value={draft.maxHoldMinutes} onCommit={(n) => set({ maxHoldMinutes: n })} step="10" hint="0 = без лимита" suffix="мин" />
-          </div>
-          <NumField
-            id="reentryCooldownSec"
-            label="Кулдаун ре-входа"
-            value={draft.reentryCooldownSec}
-            onCommit={(n) => set({ reentryCooldownSec: n })}
-            step="30"
-            hint="Пауза перед повторным входом после стоп-лосса/лимита удержания; 0 = выкл."
-            suffix="с"
-          />
           <div className="flex items-center justify-between rounded-md border border-border px-3 py-2">
             <div>
-              <p className="text-xs font-medium">Авто-торговля (demo)</p>
-              <p className="text-[11px] text-muted-foreground">Открывать/закрывать по сигналам автоматически</p>
+              <p className="text-xs font-medium inline-flex items-center gap-1.5">
+                Авто-торговля (демо)
+                <Hint text="Бот сам открывает спред, когда чистая выгода доходит до порога входа, и сам закрывает по порогу выхода, стоп-лоссу или лимиту времени. Работает только в демо-режиме." />
+              </p>
+              <p className="text-[11px] text-muted-foreground">
+                Открывать/закрывать по сигналам автоматически
+              </p>
             </div>
             <Switch checked={draft.autoTrade} onCheckedChange={(v) => set({ autoTrade: v })} />
           </div>
-          <NumField id="demoStartingBalanceUsdt" label="Стартовый демо-баланс" value={draft.demoStartingBalanceUsdt} onCommit={(n) => set({ demoStartingBalanceUsdt: n })} step="100" hint="Применяется к балансу счёта" suffix="$" />
+
+          {/* — Продвинутые: запасы и защита — свёрнуто, дефолтов хватает — */}
+          <Collapsible>
+            <CollapsibleTrigger className="group w-full flex items-center justify-between gap-2 border-t border-border pt-2.5 text-xs text-muted-foreground hover:text-foreground transition-colors">
+              <span className="inline-flex items-center gap-1.5">
+                <Settings2 className="h-3.5 w-3.5" />
+                Продвинутые настройки
+                <span className="text-[10px] text-muted-foreground/70">
+                  (запасы, стоп-лосс, паузы)
+                </span>
+              </span>
+              <ChevronDown className="h-3.5 w-3.5 shrink-0 transition-transform group-data-[state=open]:rotate-180" />
+            </CollapsibleTrigger>
+            <CollapsibleContent className="space-y-3 pt-3">
+              <div className="grid grid-cols-2 gap-2">
+                <NumField
+                  id="slippageBufferPct"
+                  label="Запас на проскальзывание"
+                  tooltip="Цены могут уехать, пока ордера едут на биржи. Этот % дополнительно вычитается из выгоды, чтобы сигнал не переоценивал исполнение."
+                  value={draft.slippageBufferPct}
+                  onCommit={(n) => set({ slippageBufferPct: n })}
+                  step="0.01"
+                  suffix="%"
+                />
+                <NumField
+                  id="fundingBufferPct"
+                  label="Запас на funding-платежи"
+                  tooltip="Пока позиция открыта, биржи начисляют funding (плату за удержание). Этот % вычитается из выгоды как компенсация."
+                  value={draft.fundingBufferPct}
+                  onCommit={(n) => set({ fundingBufferPct: n })}
+                  step="0.01"
+                  suffix="%"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <NumField
+                  id="stopLossWidenPct"
+                  label="Стоп-лосс (шире входа)"
+                  tooltip="Аварийное закрытие с убытком, если расхождение не сузится, а РАСШИРИТСЯ до «вход + это значение». 0 = выключено."
+                  value={draft.stopLossWidenPct}
+                  onCommit={(n) => set({ stopLossWidenPct: n })}
+                  step="0.1"
+                  hint="0 = выкл."
+                  suffix="%"
+                />
+                <NumField
+                  id="maxHoldMinutes"
+                  label="Макс. время удержания"
+                  tooltip="Позиция закрывается по времени, даже если спред не сошёлся: деньги не «зависают» в рынке бесконечно. 0 = без лимита."
+                  value={draft.maxHoldMinutes}
+                  onCommit={(n) => set({ maxHoldMinutes: n })}
+                  step="10"
+                  hint="0 = без лимита"
+                  suffix="мин"
+                />
+              </div>
+              <NumField
+                id="reentryCooldownSec"
+                label="Пауза перед повторным входом"
+                tooltip="После закрытия по стоп-лоссу или лимиту времени бот выжидает это время, прежде чем снова входить в ту же монету. Защита от «пилы». 0 = выкл."
+                value={draft.reentryCooldownSec}
+                onCommit={(n) => set({ reentryCooldownSec: n })}
+                step="30"
+                hint="после стоп-лосса/лимита удержания; 0 = выкл."
+                suffix="с"
+              />
+              <NumField
+                id="demoStartingBalanceUsdt"
+                label="Стартовый демо-баланс"
+                tooltip="Виртуальный стартовый баланс демо-счёта. Применяется при сбросе демо (кнопка в шапке)."
+                value={draft.demoStartingBalanceUsdt}
+                onCommit={(n) => set({ demoStartingBalanceUsdt: n })}
+                step="100"
+                hint="применяется при сбросе демо"
+                suffix="$"
+              />
+            </CollapsibleContent>
+          </Collapsible>
 
           <Separator />
           <Button className="w-full" onClick={() => save()} disabled={saving}>
@@ -297,8 +427,11 @@ export function SettingsPanel({
         </CardContent>
       </Card>
 
-      <Badge variant="outline" className="justify-center text-[11px] text-muted-foreground font-normal">
-        Сигнал строго по исполняемым ценам: ask/bid, VWAP 50 уровней стакана
+      <Badge
+        variant="outline"
+        className="justify-center whitespace-normal text-center leading-snug py-1.5 text-[11px] text-muted-foreground font-normal"
+      >
+        Сигналы считаются по реальным ценам исполнения — ask/bid и VWAP по стакану
       </Badge>
     </div>
   );
