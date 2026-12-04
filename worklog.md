@@ -35,7 +35,7 @@ Work Log:
 - Фандинг (в отчёт): Aster -0.309%/4ч, Bybit -0.281%/4ч; для хеджа лонг Aster/шорт Bybit нетто ≈ +0.03%/интервал — почти нейтрально
 - Графики: make_charts_era.py → download/assets/era_spread.png, era_equity.png, era_hist.png (DejaVu Sans, подписи «Рис. N» в PDF)
 - PDF (полная цепочка pdf-скилла перечитана: SKILL.md, fonts.md, report.md целиком, cover.md T07, palette, charts, overflow, pagination, typography, fill-engine, cover-backgrounds, geometry): build_report_era.py (8 разделов, TocDocTemplate+multiBuild, Template 07 palette, install_font_fallback, таблицы Paragraph-only, KPI-карточки, живой замер глубины в разделе 7), cover_era.html (Template 07 Crystal Blue) → poster_validate PASS → cover_validate PASS → html2poster 794px → merge_pdf_era.py (normalize A4) → meta.brand, font.check 0 issues, pages.clean 0 blank, pdf_qa PASS 12/12, визуальный QA страниц 1/2/4/8
-- Деливераблы [без слиппеджа — верхняя граница]: download/Бэктест_ERAUSDT_AsterDex_Bybit.pdf (11 стр., 868 KB), download/backtest_ERA_trades.csv (44 сделки); честный прогон со слиппеджем и фандингом: download/backtest_ERA_full_summary.json, download/backtest_ERA_full_trades.csv
+- Деливераблы [без слиппеджа — верхняя граница]: download/backtest_ERAUSDT_Aster_Bybit.pdf (11 стр., 868 KB), download/backtest_ERA_trades.csv (44 сделки); честный прогон со слиппеджем и фандингом: download/backtest_ERA_full_summary.json, download/backtest_ERA_full_trades.csv
 
 Stage Summary:
 - ERAUSDT [без слиппеджа — верхняя граница]: 44 цикла/24ч, 100% в плюс, net +$182.31 (General) / +$129.51 (Group B); гарантированный захват 0.4%=$4.00 покрывает комиссию B с запасом $0.90 — ровно до тех пор, пока слиппедж равен нулю. Честный прогон (калибровка слиппеджа по стакану, фандинг, вход 0.7/выход 0.2, окно 28.10.2026 00:21 — 29.10.2026 00:20 МСК): 6 сделок, 50% в плюс, net +$9.92 (General) / +$2.72 (Group B) — download/backtest_ERA_full_summary.json. Экономика цикла остаётся прочнее, чем у DOOD при 0.5/0.2 (+$9.92 против −$11.65 в честных прогонах), но это уже не 100% в плюс
@@ -130,7 +130,7 @@ Work Log:
 Stage Summary:
 - Итог бэктеста [без слиппеджа и фандинга — верхняя граница]: 116 сделок/24ч, 100% в плюс, gross $726.31, net +$505.91 (Aster General) / +$366.71 (Group B); спред −1.72%…+0.63%, mean −0.42%; медиана длительности 5.5 мин; чувствительность: оптимум 0.5/0.3 ($575.93), входы 0.4–0.6% робастны. Честный прогон со слиппеджем (калибровка по стакану) и фандингом — scripts/dood_full_results.json, окно 28.10.2026 00:41 — 29.10.2026 00:40 МСК, вход 0.7/выход 0.2: 17 сделок, 52.9% в плюс, net −$11.65 (General) / −$32.05 (Group B)
 - Ключевой вывод отчёта: результат — верхняя граница «идеального исполнения»; при реалистичном слиппедже 0.5–0.8%/круг нужен порог входа ~1.2–1.5% или maker-исполнение; расчёт со слиппеджем и фандингом это подтверждает: scripts/dood_full_results.json
-- Артефакты [без слиппеджа — верхняя граница]: download/Бэктест_DOODUSDT_AsterDex_Bybit.pdf (10 стр.), download/backtest_DOOD_trades.csv, download/assets/bt_*.png, download/assets/cover_dood_source.html
+- Артефакты [без слиппеджа — верхняя граница]: download/backtest_DOODUSDT_Aster_Bybit.pdf (10 стр.), download/backtest_DOOD_trades.csv, download/assets/bt_*.png, download/assets/cover_dood_source.html
 - Скрипты (персистентные): scripts/fetch_dood.py, backtest_dood.py, extra_stats.py, make_charts.py, build_report.py, merge_pdf.py; данные scripts/data_*.json, backtest_*.json
 
 ---

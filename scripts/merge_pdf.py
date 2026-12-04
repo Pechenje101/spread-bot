@@ -6,7 +6,7 @@ A4_W, A4_H = 595.28, 841.89
 
 COVER = "/home/z/my-project/scripts/cover_dood.pdf"
 BODY = "/home/z/my-project/scripts/body_dood.pdf"
-OUT = "/home/z/my-project/download/Бэктест_DOODUSDT_AsterDex_Bybit.pdf"
+OUT = "/home/z/my-project/download/backtest_DOODUSDT_Aster_Bybit.pdf"
 
 
 def normalize(page):
