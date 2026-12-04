@@ -39,6 +39,13 @@ model BotSettings {
   // кулдаун ре-входа после аварийного закрытия (stoploss/maxhold), сек;
   // паритет с reentryCooldownSec в конфиге CLI-бота
   reentryCooldownSec Int  @default(300)
+  // maker-вход для экспортируемого конфига CLI-бота: первая нога открывается
+  // post-only лимитником (makerEntryVenues = обе биржи пары); действует только
+  // в real-режиме бота, демо-движок терминала это поле не использует
+  makerEntry        Boolean  @default(true)
+  // сколько секунд бот ждёт исполнение maker-ордера до отката на taker
+  // (паритет с makerTimeoutSec в конфиге CLI-бота)
+  makerTimeoutSec   Int      @default(20)
   // авто-исполнение сигналов в demo
   autoTrade      Boolean  @default(true)
   // виртуальный демо-баланс (применяется при первом старте; сброс через /api/reset)

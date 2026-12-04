@@ -83,6 +83,9 @@ export interface TerminalSettings {
   stopLossWidenPct: number;
   maxHoldMinutes: number;
   reentryCooldownSec: number;
+  // maker-вход для экспортируемого конфига CLI-бота (real-режим бота)
+  makerEntry: boolean;
+  makerTimeoutSec: number;
   autoTrade: boolean;
   demoStartingBalanceUsdt: number;
 }

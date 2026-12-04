@@ -338,6 +338,37 @@ export function SettingsPanel({
             <Switch checked={draft.autoTrade} onCheckedChange={(v) => set({ autoTrade: v })} />
           </div>
 
+          <div className="space-y-3 rounded-md border border-border px-3 py-2">
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <p className="text-xs font-medium inline-flex items-center gap-1.5">
+                  Maker-вход
+                  <Hint text="Для бота на реальном счёте (конфиг выгружается из терминала): первая нога открывается лимитным ордером по своей цене и ждёт исполнения до таймаута. Ордер может не исполниться за это время — тогда бот отменяет его и входит как обычно, по рыночной цене. Демо-терминал эту настройку не использует." />
+                </p>
+                <p className="text-[11px] text-muted-foreground">
+                  Дешевле по комиссиям, но вход не гарантирован; без исполнителя — откат на обычный вход
+                </p>
+              </div>
+              <Switch
+                checked={draft.makerEntry}
+                onCheckedChange={(v) => set({ makerEntry: v })}
+                aria-label="Maker-вход"
+              />
+            </div>
+            {draft.makerEntry && (
+              <NumField
+                id="makerTimeoutSec"
+                label="Ожидание maker-ордера"
+                tooltip="Сколько секунд бот ждёт исполнения лимитного ордера первой ноги. Если ордер не исполнен — остаток отменяется и вход идёт по рыночной цене. Меньше — чаще откат на рыночный вход, больше — дольше окно, в котором вторая нога ещё не открыта."
+                value={draft.makerTimeoutSec}
+                onCommit={(n) => set({ makerTimeoutSec: n })}
+                step="5"
+                hint="если не исполнился — вход по рынку"
+                suffix="с"
+              />
+            )}
+          </div>
+
           {/* — Продвинутые: запасы и защита — свёрнуто, дефолтов хватает — */}
           <Collapsible>
             <CollapsibleTrigger className="group w-full flex items-center justify-between gap-2 border-t border-border pt-2.5 text-xs text-muted-foreground hover:text-foreground transition-colors">

@@ -70,6 +70,8 @@ export function serializeSettings(s: BotSettings) {
     stopLossWidenPct: r6(s.stopLossWidenPct),
     maxHoldMinutes: s.maxHoldMinutes,
     reentryCooldownSec: s.reentryCooldownSec,
+    makerEntry: s.makerEntry,
+    makerTimeoutSec: s.makerTimeoutSec,
     autoTrade: s.autoTrade,
     demoStartingBalanceUsdt: r6(s.demoStartingBalanceUsdt),
   };
@@ -92,6 +94,8 @@ export interface UpdateSettingsInput {
   stopLossWidenPct?: number;
   maxHoldMinutes?: number;
   reentryCooldownSec?: number;
+  makerEntry?: boolean;
+  makerTimeoutSec?: number;
   autoTrade?: boolean;
   demoStartingBalanceUsdt?: number;
 }
@@ -131,6 +135,11 @@ export async function updateSettings(patch: UpdateSettingsInput): Promise<BotSet
     data.maxHoldMinutes = Math.round(clampPos(patch.maxHoldMinutes, 60 * 24 * 30));
   if (typeof patch.reentryCooldownSec === "number")
     data.reentryCooldownSec = Math.round(clampPos(patch.reentryCooldownSec, 60 * 60 * 24 * 7));
+  if (typeof patch.makerEntry === "boolean") data.makerEntry = patch.makerEntry;
+  // окно maker-ордера: короче 1 с бессмысленно, дольше 5 минут надолго держит
+  // позицию без хеджа (исполнитель бота режет снизу на 1 с — maker_settings)
+  if (typeof patch.makerTimeoutSec === "number" && Number.isFinite(patch.makerTimeoutSec))
+    data.makerTimeoutSec = Math.round(Math.min(Math.max(patch.makerTimeoutSec, 1), 300));
   if (typeof patch.autoTrade === "boolean") data.autoTrade = patch.autoTrade;
   if (typeof patch.demoStartingBalanceUsdt === "number")
     data.demoStartingBalanceUsdt = Math.min(Math.max(patch.demoStartingBalanceUsdt, 10), 100_000_000);
@@ -843,6 +852,11 @@ export async function buildCliConfig(): Promise<Record<string, unknown>> {
       stopLossWidenPct: s.stopLossWidenPct,
       maxHoldMinutes: s.maxHoldMinutes,
       reentryCooldownSec: s.reentryCooldownSec,
+      // §maker шаблона: на этих биржах первая нога открывается post-only
+      // лимитником; пустой список = везде taker. Ключи — из
+      // templates/config.spread_convergence.json (проверяет export-config.test.ts)
+      makerEntryVenues: s.makerEntry ? [s.venueA, s.venueB] : [],
+      makerTimeoutSec: s.makerTimeoutSec,
     },
   };
 }
