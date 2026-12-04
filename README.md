@@ -27,9 +27,11 @@ bun run dev                                # или dev-режим
 ```bash
 bun run lint        # eslint
 bunx tsc --noEmit   # типы (проверка также включена в next build)
-bun run test        # vitest: сигнальный слой lib/signal.ts
+bun run test        # vitest: сигнальный слой, движок, шлюз доступа, ограничитель частоты
 bun run build       # прод-сборка
 ```
+
+Сигнальный слой существует в двух видах — Python (`funding-arb-upstream/scripts/market/spread_signal.py`) и его порт `src/lib/signal.ts`. Их соответствие держит golden-тест `src/lib/__tests__/signal.parity.test.ts`: он сверяет порт с ответами Python из `tests/fixtures/signal-cases.json` (66 кейсов, допуск `1e-6`). Если формулу в Python меняют намеренно, фикстуры пересчитываются тем же изменением: `python3 tests/gen_signal_fixtures.py` (а `--check` сверяет файл с эталоном, не записывая ничего).
 
 CI: `.github/workflows/web-ci.yml` (lint + tsc + vitest + build на каждый push/PR).
 
