@@ -5,8 +5,12 @@
 ## Запуск
 
 ```bash
+cp .env.example .env
+# DATABASE_URL — только абсолютный путь (причина — в таблице ниже)
+sed -i "s|^DATABASE_URL=.*|DATABASE_URL=\"file:$PWD/data/custom.db\"|" .env
+# в TERMINAL_TOKEN впишите ключ: openssl rand -hex 32 (в production обязателен)
 bun install
-bunx prisma generate && bun run db:push   # SQLite: db/custom.db
+bunx prisma generate && bun run db:push   # SQLite: data/custom.db
 bun run build && bun run start             # прод-сервер на :3000
 bun run dev                                # или dev-режим
 ```
@@ -15,9 +19,11 @@ bun run dev                                # или dev-режим
 
 ## Переменные окружения
 
+Скопируйте `.env.example` в `.env` и при необходимости измените значения; они совпадают с переменными, которые читает код терминала (`grep -rn "process.env\." src/`). Сам `.env` в git не попадает, `.env.example` — попадает.
+
 | Переменная | Назначение |
 |---|---|
-| `DATABASE_URL` | SQLite-файл (например `file:./db/custom.db`) |
+| `DATABASE_URL` | Абсолютный путь к SQLite-файлу терминала (например `file:/opt/spread-arb-terminal/data/custom.db`); недостающие каталоги `prisma db push` создаёт сам. Относительный путь вида `file:./data/custom.db` использовать нельзя: `prisma db push` и dev-сервер отсчитывают его от каталога `prisma/`, а прод-сборка — от `.next/standalone/`, и сервер открывает пустую базу вместо той, куда загружена схема (каждый запрос к базе отвечает 500) |
 | `TERMINAL_TOKEN` | **Ключ доступа**: страница и все `/api/*` (включая `/api/tick` с auto-trade, `/api/reset`, `/api/settings`) доступны только после входа через `/auth` (HttpOnly-cookie на 30 дней; в куке не сам ключ, а HMAC-идентификатор сессии). **В production сервер без ключа не стартует** — завершается с кодом 1 и подсказкой `openssl rand -hex 32`. Не задан в dev — режим «localhost для одного пользователя» с предупреждением в лог |
 | `QUOTES_WS_HTTP` | Адрес HTTP-лица WS-хаба (по умолчанию `http://127.0.0.1:3031`) |
 | `FARB_PYTHON` | Интерпретатор для `credential_status.py` (по умолчанию `python3`) |
