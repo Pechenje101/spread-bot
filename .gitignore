@@ -40,6 +40,16 @@ yarn-error.log*
 
 # runtime data (SQLite database — never publish)
 /db/
+# база терминала, которую создаёт `prisma db push` по DATABASE_URL
+/data/
+# артефакты, которых нет в выдаче: графики и вложенный архив бэктестов,
+# скриншоты QA, загруженные документы, pid-файл dev-скрипта
+download/*.png
+download/*.zip
+scripts/qa_*.png
+scripts/*_page_*.png
+upload/
+.zscripts/*.pid
 
 
 # typescript
