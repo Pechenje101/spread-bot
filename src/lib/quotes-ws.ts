@@ -1,6 +1,7 @@
 /**
  * Live WS quotes for the terminal — socket.io client of the quotes-ws
- * mini-service (port 3030 via Caddy XTransformPort).
+ * mini-service (port 3030 via the preview-only `?XTransformPort=` route —
+ * see Caddyfile.preview; the production Caddyfile does not have it).
  *
  * The service subscribes to public exchange WS streams and maintains L2
  * books; this client keeps a local mirror and exposes a React hook.

@@ -1,17 +1,11 @@
+# Конфиг по умолчанию — для прод-сервера.
+#
+# Единственный upstream — веб-терминал на :3000. Прокси на произвольный
+# localhost-порт (выбор порта через query-параметр) сюда НЕ возвращать: это
+# открытый прокси, через который любой посетитель может достучаться до
+# локальных служб, не предназначенных для наружного доступа. Такой маршрут
+# живёт только в Caddyfile.preview (изолированная песочница).
 :81 {
-	@transform_port_query {
-		query XTransformPort=*
-	}
-
-	handle @transform_port_query {
-		reverse_proxy localhost:{query.XTransformPort} {
-			header_up Host {host}
-			header_up X-Forwarded-For {remote_host}
-			header_up X-Forwarded-Proto {scheme}
-			header_up X-Real-IP {remote_host}
-		}
-	}
-
 	handle {
 		reverse_proxy localhost:3000 {
 			header_up Host {host}

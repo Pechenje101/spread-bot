@@ -1,0 +1,31 @@
+# ТОЛЬКО для изолированного превью-окружения песочницы. На прод-сервере
+# использовать нельзя — берите Caddyfile из корня.
+#
+# Отличие от прод-конфига: маршрут ?XTransformPort=<порт> отдаёт запрос на
+# любой localhost-порт. Он нужен браузерному клиенту котировок
+# (src/lib/quotes-ws.ts: socket.io ходит на тот же origin с
+# ?XTransformPort=3030), но одновременно это открытый прокси: посетитель сам
+# выбирает, к какой локальной службе достучаться.
+:81 {
+	@transform_port_query {
+		query XTransformPort=*
+	}
+
+	handle @transform_port_query {
+		reverse_proxy localhost:{query.XTransformPort} {
+			header_up Host {host}
+			header_up X-Forwarded-For {remote_host}
+			header_up X-Forwarded-Proto {scheme}
+			header_up X-Real-IP {remote_host}
+		}
+	}
+
+	handle {
+		reverse_proxy localhost:3000 {
+			header_up Host {host}
+			header_up X-Forwarded-For {remote_host}
+			header_up X-Forwarded-Proto {scheme}
+			header_up X-Real-IP {remote_host}
+		}
+	}
+}
