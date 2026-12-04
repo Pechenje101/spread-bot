@@ -25,6 +25,11 @@
 export const SESSION_COOKIE = "farb_term";
 export const SESSION_MAX_AGE_SEC = 60 * 60 * 24 * 30; // 30 дней
 
+/** Инструкция для production без токена: её печатает старт сервера (src/instrumentation.ts)
+ *  и возвращает middleware (503). */
+export const MISSING_TOKEN_MESSAGE =
+  "TERMINAL_TOKEN is required in production. Generate one: openssl rand -hex 32";
+
 const HEX_BYTES = 32; // nonce и sid — по 32 байта
 const HEX_RE = /^[0-9a-f]{64}$/;
 

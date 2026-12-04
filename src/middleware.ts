@@ -1,8 +1,13 @@
 import { NextRequest, NextResponse } from "next/server";
-import { SESSION_COOKIE, readTerminalToken, verifySession } from "@/lib/auth-token";
+import {
+  MISSING_TOKEN_MESSAGE,
+  SESSION_COOKIE,
+  readTerminalToken,
+  verifySession,
+} from "@/lib/auth-token";
 
 /**
- * Terminal access gate (opt-in).
+ * Terminal access gate (opt-in in dev, mandatory in production).
  *
  * Set TERMINAL_TOKEN in the server environment to require a session cookie
  * for the page and EVERY /api route (incl. mutations: open/close/reset/
@@ -14,15 +19,38 @@ import { SESSION_COOKIE, readTerminalToken, verifySession } from "@/lib/auth-tok
  * because this file is bundled for the Edge runtime (see src/lib/auth-token.ts).
  *
  * Without TERMINAL_TOKEN the terminal stays open — that is the documented
- * "localhost single-user" mode; exposing it behind a proxy (Caddy) without
- * the token is explicitly NOT recommended (see README).
+ * "localhost single-user" mode for development; a warning is logged on the
+ * first request. In production a missing token refuses every request here
+ * (503), and the server refuses to start at all (src/instrumentation.ts).
+ * Exposing the terminal behind a proxy (Caddy) without the token is
+ * explicitly NOT recommended (see README).
  *
  * NOTE: new pages must be added to the matcher below or they stay public.
  */
 
+/** Предупреждение про открытый режим печатается один раз на процесс. */
+let warnedOpenAccess = false;
+
 export async function middleware(req: NextRequest) {
   const token = readTerminalToken();
-  if (!token) return NextResponse.next();
+  if (!token) {
+    if (process.env.NODE_ENV === "production") {
+      // fail closed: в production открытого режима нет
+      return NextResponse.json(
+        { ok: false, reason: MISSING_TOKEN_MESSAGE },
+        { status: 503, headers: { "Cache-Control": "no-store" } }
+      );
+    }
+    if (!warnedOpenAccess) {
+      warnedOpenAccess = true;
+      console.warn(
+        "[terminal] TERMINAL_TOKEN не задан — терминал открыт без пароля " +
+          "(режим localhost для одного пользователя). Для production задайте: " +
+          "openssl rand -hex 32"
+      );
+    }
+    return NextResponse.next();
+  }
   // Логин-эндпоинт должен быть доступен ДО выдачи cookie — иначе замкнутый круг
   if (req.nextUrl.pathname === "/api/auth") return NextResponse.next();
   if (await verifySession(req.cookies.get(SESSION_COOKIE)?.value, token)) {

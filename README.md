@@ -18,7 +18,7 @@ bun run dev                                # или dev-режим
 | Переменная | Назначение |
 |---|---|
 | `DATABASE_URL` | SQLite-файл (например `file:./db/custom.db`) |
-| `TERMINAL_TOKEN` | **Ключ доступа**: если задан — страница и все `/api/*` (включая `/api/tick` с auto-trade, `/api/reset`, `/api/settings`) доступны только после входа через `/auth` (HttpOnly-cookie на 30 дней). Не задан — режим «localhost для одного пользователя»; выставлять терминал в сеть без токена не рекомендуется |
+| `TERMINAL_TOKEN` | **Ключ доступа**: страница и все `/api/*` (включая `/api/tick` с auto-trade, `/api/reset`, `/api/settings`) доступны только после входа через `/auth` (HttpOnly-cookie на 30 дней; в куке не сам ключ, а HMAC-идентификатор сессии). **В production сервер без ключа не стартует** — завершается с кодом 1 и подсказкой `openssl rand -hex 32`. Не задан в dev — режим «localhost для одного пользователя» с предупреждением в лог |
 | `QUOTES_WS_HTTP` | Адрес HTTP-лица WS-хаба (по умолчанию `http://127.0.0.1:3031`) |
 | `FARB_PYTHON` | Интерпретатор для `credential_status.py` (по умолчанию `python3`) |
 
