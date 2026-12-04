@@ -61,4 +61,5 @@ def _isolated_runtime_state(tmp_path, monkeypatch):
     monkeypatch.setattr(pers, "_db_file", tmp_path / "state.db")
     monkeypatch.setattr(ij, "_journal_file", tmp_path / "intents.jsonl")
     monkeypatch.setattr(sig, "BOOK_FRESHNESS_PATH", tmp_path / "book_freshness.json")
+    re_.reset_unpersisted_api_errors()  # in-memory twin of the breaker state file
     yield

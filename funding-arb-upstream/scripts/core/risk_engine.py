@@ -33,8 +33,11 @@ blocked by ANY unresolved state).
 from __future__ import annotations
 
 import json
+import os
 import sys
+import threading
 import time
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -43,6 +46,8 @@ from typing import Any
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
+
+from core.file_lock import lock_exclusive, unlock  # noqa: E402
 
 DATA_DIR = SCRIPTS_DIR / "data" / "spread-convergence"
 BREAKER_STATE_PATH = DATA_DIR / "risk_state.json"
@@ -113,42 +118,152 @@ def limits_from_cfg(cfg: dict[str, Any] | None) -> RiskLimits:
     )
 
 
-# ── Breaker state (shared JSON file; small + lock-free appends are fine at
-#    the ~1 write/min rate this bot produces; readers tolerate stale data) ──
+# ── Breaker state (shared JSON file) ────────────────────────────────────────
+#
+# The file is updated read-modify-write under an exclusive lock
+# (core/file_lock.py) and replaced atomically (tmp + os.replace), so two
+# writers — threads or processes — never lose each other's errors and a reader
+# never sees a half-written file. The old lock-free version did lose them:
+# two writers recording 50 errors each left 1 entry in the file, i.e. the
+# §8.3 breaker was fed a small fraction of the real error count.
+#
+# Read side is fail-closed: a missing or empty file is a fresh state, but a
+# file that exists and cannot be parsed raises BreakerStateUnreadable, and
+# pre_trade_check then blocks entries instead of reading "0 errors".
+#
+# Write side is fail-safe: note_api_error() is called from exception handlers
+# and must never raise. If the state cannot be persisted (disk full, lock
+# unavailable, corrupt file kept as evidence) the error is flagged in
+# breaker_persist_error() and counted in memory; pre_trade_check adds that
+# count to the breaker tally for as long as this process lives.
+
+
+class BreakerStateUnreadable(RuntimeError):
+    """The shared breaker state exists but cannot be read or parsed."""
+
+
+# API errors this process could not persist (timestamps), and the last reason.
+_UNPERSISTED_ERRORS: list[float] = []
+_UNPERSISTED_LOCK = threading.Lock()
+_PERSIST_ERROR: str | None = None
+
+
+def reset_unpersisted_api_errors() -> None:
+    """Forget the in-process fallback counter (used by the test isolation fixture)."""
+    global _PERSIST_ERROR
+    with _UNPERSISTED_LOCK:
+        _UNPERSISTED_ERRORS.clear()
+        _PERSIST_ERROR = None
+
+
+def unpersisted_api_errors(window_sec: float = _API_ERROR_WINDOW_SEC) -> list[float]:
+    """Timestamps of API errors recorded in memory inside the window."""
+    cutoff = time.time() - window_sec
+    with _UNPERSISTED_LOCK:
+        return [ts for ts in _UNPERSISTED_ERRORS if ts >= cutoff]
+
+
+def breaker_persist_error() -> str | None:
+    """Why the last attempt to persist an API error failed; None when it did not."""
+    return _PERSIST_ERROR
+
+
+def _note_persist_failure(error: BaseException, ts: float) -> None:
+    global _PERSIST_ERROR
+    with _UNPERSISTED_LOCK:
+        _UNPERSISTED_ERRORS.append(ts)
+        # keep some history, like the file does
+        keep_from = ts - _API_ERROR_WINDOW_SEC * 4
+        _UNPERSISTED_ERRORS[:] = [t for t in _UNPERSISTED_ERRORS if t >= keep_from]
+        _PERSIST_ERROR = f"{type(error).__name__}: {error}"[:160]
 
 
 def _load_breaker_state() -> dict[str, Any]:
+    """Read the shared state. Missing/empty file = fresh state; anything that
+    exists but cannot be parsed raises BreakerStateUnreadable."""
     try:
-        return json.loads(BREAKER_STATE_PATH.read_text(encoding="utf-8"))
-    except Exception:
+        raw = BREAKER_STATE_PATH.read_text(encoding="utf-8")
+    except FileNotFoundError:
         return {"api_errors": []}
+    except OSError as e:
+        raise BreakerStateUnreadable(
+            f"{BREAKER_STATE_PATH.name}: cannot read ({type(e).__name__}: {e})"
+        ) from e
+    if not raw.strip():
+        return {"api_errors": []}
+    try:
+        state = json.loads(raw)
+    except ValueError as e:
+        raise BreakerStateUnreadable(
+            f"{BREAKER_STATE_PATH.name}: corrupt JSON ({type(e).__name__})"
+        ) from e
+    if not isinstance(state, dict) or not isinstance(state.get("api_errors", []), list):
+        raise BreakerStateUnreadable(
+            f"{BREAKER_STATE_PATH.name}: unexpected structure "
+            "(expected an object with an api_errors list)"
+        )
+    return state
 
 
 def _save_breaker_state(state: dict[str, Any]) -> None:
+    """Persist the state atomically. Raises on failure — the caller decides."""
+    path = Path(BREAKER_STATE_PATH)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     try:
-        BREAKER_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        BREAKER_STATE_PATH.write_text(
-            json.dumps(state, ensure_ascii=False), encoding="utf-8"
-        )
-    except Exception:
-        pass  # observability must never break trading
+        tmp.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, path)
+    except BaseException:
+        with suppress(OSError):
+            tmp.unlink(missing_ok=True)
+        raise
+
+
+@contextmanager
+def _breaker_locked():
+    """Hold the exclusive lock on the breaker state for one read-modify-write."""
+    lock_path = Path(BREAKER_STATE_PATH).with_suffix(".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = open(lock_path, "w")
+    try:
+        lock_exclusive(fd)
+        yield
+    finally:
+        unlock(fd)
+        fd.close()
 
 
 def note_api_error(source: str = "", detail: str = "") -> None:
-    """Record an API error for the §8.3 error-rate circuit breaker."""
-    state = _load_breaker_state()
-    errors = [e for e in state.get("api_errors", []) if isinstance(e, dict)]
-    errors.append({"ts": time.time(), "source": str(source)[:40],
-                   "detail": str(detail)[:120]})
-    cutoff = time.time() - _API_ERROR_WINDOW_SEC * 4  # keep some history
-    state["api_errors"] = [e for e in errors if float(e.get("ts", 0)) >= cutoff]
-    _save_breaker_state(state)
+    """Record an API error for the §8.3 error-rate circuit breaker.
+
+    Never raises: callers invoke it from their own exception handlers. An
+    error that cannot be persisted is counted in memory (see the block
+    comment above) and reported through breaker_persist_error().
+    """
+    now = time.time()
+    try:
+        with _breaker_locked():
+            state = _load_breaker_state()
+            errors = [e for e in state.get("api_errors", []) if isinstance(e, dict)]
+            errors.append({"ts": now, "source": str(source)[:40],
+                           "detail": str(detail)[:120]})
+            cutoff = now - _API_ERROR_WINDOW_SEC * 4  # keep some history
+            state["api_errors"] = [e for e in errors if float(e.get("ts", 0)) >= cutoff]
+            _save_breaker_state(state)
+    except Exception as e:
+        _note_persist_failure(e, now)
 
 
 def api_errors_in_window(window_sec: float = _API_ERROR_WINDOW_SEC) -> list[dict[str, Any]]:
+    """API errors recorded in the shared state inside the window.
+
+    Raises BreakerStateUnreadable when the state cannot be parsed: the caller
+    must treat that as an unknown error count, never as zero.
+    """
     state = _load_breaker_state()
     cutoff = time.time() - window_sec
-    return [e for e in state.get("api_errors", []) if float(e.get("ts", 0)) >= cutoff]
+    return [e for e in state.get("api_errors", [])
+            if isinstance(e, dict) and float(e.get("ts", 0)) >= cutoff]
 
 
 def _load_ledger_strict(path: Path) -> list[dict[str, Any]] | None:
@@ -487,12 +602,22 @@ def pre_trade_check(
                 )
         details["margin"] = margin_state
 
-    # 5) API error-rate breaker (§8.3).
-    api_errors = api_errors_in_window(limits.api_error_window_sec)
-    details["api_errors_in_window"] = len(api_errors)
-    if len(api_errors) >= limits.max_api_errors:
+    # 5) API error-rate breaker (§8.3). Fail-closed on an unreadable state, and
+    #    API errors this process could not persist are added from memory —
+    #    otherwise a full disk would silently disarm the breaker.
+    try:
+        api_errors = api_errors_in_window(limits.api_error_window_sec)
+    except BreakerStateUnreadable as e:
+        api_errors = []
+        reasons.append(f"breaker state unreadable ({e}) — fail-closed")
+    unpersisted = unpersisted_api_errors(limits.api_error_window_sec)
+    api_error_count = len(api_errors) + len(unpersisted)
+    details["api_errors_in_window"] = api_error_count
+    if unpersisted:
+        details["api_errors_unpersisted"] = len(unpersisted)
+    if api_error_count >= limits.max_api_errors:
         reasons.append(
-            f"API error breaker: {len(api_errors)} errors in "
+            f"API error breaker: {api_error_count} errors in "
             f"{limits.api_error_window_sec:.0f}s >= {limits.max_api_errors}"
         )
 

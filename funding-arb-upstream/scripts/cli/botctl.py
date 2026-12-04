@@ -34,10 +34,13 @@ if str(SCRIPTS_DIR) not in sys.path:
 from core.kill_switch import is_halted  # noqa: E402
 from core.risk_engine import (  # noqa: E402
     BREAKER_STATE_PATH,
+    BreakerStateUnreadable,
     api_errors_in_window,
+    breaker_persist_error,
     daily_realized_pnl,
     exposure_snapshot,
     limits_from_cfg,
+    unpersisted_api_errors,
 )
 
 
@@ -313,10 +316,21 @@ def cmd_status(args: argparse.Namespace) -> int:
     # 5) Breakers.
     print(f"PnL today (realized, est): {daily_realized_pnl(positions):+.2f} USD "
           f"(limit -{limits.max_loss_per_day_usd:.0f})")
-    errs = api_errors_in_window(limits.api_error_window_sec)
-    print(f"API errors in {limits.api_error_window_sec:.0f}s window: "
-          f"{len(errs)}/{limits.max_api_errors}"
-          + ("  ⚠ BREAKER ARMED" if len(errs) >= limits.max_api_errors else ""))
+    try:
+        errs = api_errors_in_window(limits.api_error_window_sec)
+    except BreakerStateUnreadable as e:
+        # the risk gate blocks entries in this state — say so instead of crashing
+        errs = None
+        print(f"API errors in {limits.api_error_window_sec:.0f}s window: "
+              f"UNREADABLE — entries BLOCKED (fail-closed): {e}")
+    if errs is not None:
+        print(f"API errors in {limits.api_error_window_sec:.0f}s window: "
+              f"{len(errs)}/{limits.max_api_errors}"
+              + ("  ⚠ BREAKER ARMED" if len(errs) >= limits.max_api_errors else ""))
+    unpersisted = unpersisted_api_errors(limits.api_error_window_sec)
+    if unpersisted:
+        print(f"API errors not persisted by this process: {len(unpersisted)} "
+              f"(counted by the risk gate) — {breaker_persist_error()}")
     print(f"breaker state file: {BREAKER_STATE_PATH.name}")
 
     # 6) Optional live reconciliation.
