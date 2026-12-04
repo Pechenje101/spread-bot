@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { spawn } from "child_process";
 import { existsSync } from "fs";
 import path from "path";
+import { RATE_LIMITS, enforceRateLimit } from "@/lib/rate-limit";
 
 export const dynamic = "force-dynamic";
 
@@ -48,6 +49,9 @@ function runStatusScript(): Promise<string> {
 }
 
 export async function GET(req: NextRequest) {
+  const limited = enforceRateLimit(req, RATE_LIMITS.credentials);
+  if (limited) return limited;
+
   // answers must never be cached anywhere between the script and the browser
   const headers = { "Cache-Control": "no-store" };
   const force = req.nextUrl.searchParams.get("refresh") === "1";

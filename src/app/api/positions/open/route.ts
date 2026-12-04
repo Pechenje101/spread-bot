@@ -1,9 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
 import { openPosition } from "@/lib/engine";
+import { RATE_LIMITS, enforceRateLimit } from "@/lib/rate-limit";
 
 export const dynamic = "force-dynamic";
 
 export async function POST(req: NextRequest) {
+  const limited = enforceRateLimit(req, RATE_LIMITS.positions);
+  if (limited) return limited;
   try {
     const body = await req.json().catch(() => ({}));
     const symbol = String(body?.symbol ?? "").trim();
