@@ -89,7 +89,8 @@ describe("middleware — запросы при отсутствии TERMINAL_TOK
 
   it("production без токена: API и страницы получают 503, доступ закрыт", async () => {
     vi.stubEnv("NODE_ENV", "production");
-    for (const path of ["/api/tick", "/api/settings", "/api/auth", "/"]) {
+    // /api/auth в этот список не входит: матчер его в middleware не пропускает
+    for (const path of ["/api/tick", "/api/settings", "/"]) {
       const res = await middleware(new NextRequest(`http://localhost${path}`));
       expect(res.status, path).toBe(503);
       expect(res.headers.get("cache-control"), path).toBe("no-store");

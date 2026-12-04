@@ -25,7 +25,10 @@ import {
  * Exposing the terminal behind a proxy (Caddy) without the token is
  * explicitly NOT recommended (see README).
  *
- * NOTE: new pages must be added to the matcher below or they stay public.
+ * NOTE: the matcher below is an ALLOWLIST. Everything is gated except the
+ * login endpoint, the login page, Next's static/image assets and the favicon.
+ * /api/auth never reaches this function, so it must not be checked here; a new
+ * public route must be added to the matcher on purpose.
  */
 
 /** Предупреждение про открытый режим печатается один раз на процесс. */
@@ -51,8 +54,6 @@ export async function middleware(req: NextRequest) {
     }
     return NextResponse.next();
   }
-  // Логин-эндпоинт должен быть доступен ДО выдачи cookie — иначе замкнутый круг
-  if (req.nextUrl.pathname === "/api/auth") return NextResponse.next();
   if (await verifySession(req.cookies.get(SESSION_COOKIE)?.value, token)) {
     return NextResponse.next();
   }
@@ -69,5 +70,5 @@ export async function middleware(req: NextRequest) {
 }
 
 export const config = {
-  matcher: ["/", "/api/:path*"],
+  matcher: ["/((?!api/auth|_next/static|_next/image|favicon.ico|auth).*)"],
 };
