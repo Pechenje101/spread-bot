@@ -1,16 +1,26 @@
 import { NextRequest, NextResponse } from "next/server";
 import { timingSafeEqual } from "crypto";
+import {
+  SESSION_COOKIE,
+  SESSION_MAX_AGE_SEC,
+  createSession,
+  readTerminalToken,
+} from "@/lib/auth-token";
 
 export const dynamic = "force-dynamic";
 
 /**
  * Exchange a terminal access token for an HttpOnly session cookie
  * (checked by src/middleware.ts). The token itself never reaches the
- * browser's JavaScript — only the derived cookie does.
+ * browser's JavaScript — and never the cookie either: the cookie carries
+ * `<nonce>.<sid>` with sid = HMAC-SHA256(token, nonce) (src/lib/auth-token.ts).
+ *
+ * This handler runs in the Node runtime, so the supplied token is compared
+ * with node:crypto timingSafeEqual on equal-length buffers. The cookie is
+ * minted and verified with Web Crypto so the Edge-bundled middleware can
+ * check it with the very same module.
  */
 
-const COOKIE = "farb_term";
-const MAX_AGE_SEC = 60 * 60 * 24 * 30; // 30 days
 const NO_STORE = { "Cache-Control": "no-store" };
 
 function sameToken(a: string, b: string): boolean {
@@ -24,7 +34,7 @@ function isHttps(req: NextRequest): boolean {
 }
 
 export async function POST(req: NextRequest) {
-  const token = process.env.TERMINAL_TOKEN?.trim();
+  const token = readTerminalToken();
   if (!token) {
     return NextResponse.json(
       { ok: false, reason: "TERMINAL_TOKEN не задан на сервере — авторизация отключена" },
@@ -36,13 +46,14 @@ export async function POST(req: NextRequest) {
   if (!supplied || !sameToken(supplied, token)) {
     return NextResponse.json({ ok: false, reason: "Неверный ключ доступа" }, { status: 401, headers: NO_STORE });
   }
+  const session = await createSession(token);
   const res = NextResponse.json({ ok: true }, { headers: NO_STORE });
-  res.cookies.set(COOKIE, token, {
+  res.cookies.set(SESSION_COOKIE, session.cookieValue, {
     httpOnly: true,
     sameSite: "lax",
     secure: isHttps(req),
     path: "/",
-    maxAge: MAX_AGE_SEC,
+    maxAge: SESSION_MAX_AGE_SEC,
   });
   return res;
 }
@@ -50,6 +61,6 @@ export async function POST(req: NextRequest) {
 /** Logout: drop the session cookie. */
 export async function DELETE() {
   const res = NextResponse.json({ ok: true }, { headers: NO_STORE });
-  res.cookies.set(COOKIE, "", { httpOnly: true, sameSite: "lax", path: "/", maxAge: 0 });
+  res.cookies.set(SESSION_COOKIE, "", { httpOnly: true, sameSite: "lax", path: "/", maxAge: 0 });
   return res;
 }
