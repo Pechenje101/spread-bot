@@ -1,4 +1,18 @@
 ---
+Task ID: 27
+Agent: Z.ai (main)
+Task: Доработка spread-bot по списку дефектов: блокеры безопасности, корректность, гигиена (без реальной торговли).
+
+Work Log:
+- P0 (безопасность): Caddyfile больше не открытый прокси (маршрут ?XTransformPort= вынесен в Caddyfile.preview); кука сессии — HMAC-идентификатор вместо самого токена (src/lib/auth-token.ts); в production без TERMINAL_TOKEN сервер завершается с кодом 1 (src/instrumentation.ts); ограничитель частоты для /api/tick, /api/credentials, open/close (src/lib/rate-limit.ts)
+- P1 (корректность): golden-тест соответствия Python ↔ TypeScript сигналов (66 кейсов); состояние breaker под файловой блокировкой, чтение при ошибке — fail closed; maker-вход в настройках и экспорте конфига; 61 тест движка, покрытие engine.ts 95.78% строк; результаты без модели слиппеджа помечены в worklog, в README добавлен раздел «Экономика и ограничения»
+- P2 (гигиена): удалены 10 неиспользуемых зависимостей; шесть правил ESLint включены как warn; .env.example и правило для абсолютного DATABASE_URL; артефакты выдачи не трекаются (55 файлов), имена PDF-отчётов приведены к ASCII; матчер middleware стал разрешающим списком
+- Проверки: pytest 844 passed; vitest 200 passed; tsc ok; eslint 0 errors / 22 warnings; build ok; E2E шлюза и .env.example — PASSED. Все прогоны — demo / dry-run.
+- Отчёт: download/spread-bot_report.md
+
+Stage Summary: Все пункты P0–P2 закрыты коммитами; отложенных пунктов нет. Реальная торговля не включалась ни в одном конфиге, тесте или скрипте.
+
+---
 Task ID: 6
 Agent: Z.ai (main)
 Task: Два режима торговли — demo (бумажная торговля, любые суммы и монеты) и real (реальные ордера).
