@@ -112,6 +112,9 @@ export interface PositionRow {
   entrySpreadPct: number;
   entryNetEdgePct: number;
   feesOpenUsd: number;
+  /** taker-ставки (%) ног, зафиксированные на позиции при открытии; null — позиции старого формата */
+  feeLongPct: number | null;
+  feeShortPct: number | null;
   status: string;
   exitLongPrice: number | null;
   exitShortPrice: number | null;

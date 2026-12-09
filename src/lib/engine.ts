@@ -11,7 +11,7 @@
  */
 
 import { db } from "@/lib/db";
-import type { BotSettings } from "@prisma/client";
+import type { BotSettings, Position } from "@prisma/client";
 import { fetchBooks, VENUES, type VenueId, type Book, type Level } from "./venues";
 import {
   computeEntrySignal,
@@ -21,6 +21,7 @@ import {
   type EntrySignal,
   type ExitSignal,
 } from "./signal";
+import { parseContract, priceScaleMismatch } from "./contract";
 
 export const VENUE_IDS = Object.keys(VENUES) as VenueId[];
 
@@ -101,6 +102,7 @@ export interface UpdateSettingsInput {
 }
 
 export async function updateSettings(patch: UpdateSettingsInput): Promise<BotSettings> {
+  const s = await getSettings();
   const data: Record<string, unknown> = {};
   if (patch.mode && ["demo", "real"].includes(patch.mode)) data.mode = patch.mode;
   if (Array.isArray(patch.symbols)) {
@@ -108,7 +110,24 @@ export async function updateSettings(patch: UpdateSettingsInput): Promise<BotSet
       .map((x) => String(x).toUpperCase().replace(/USDT$|USDC$|PERP$/, "").trim())
       .filter((x) => /^[A-Z0-9]{1,12}$/.test(x))
       .slice(0, 8);
-    data.symbols = JSON.stringify([...new Set(clean.length ? clean : ["ERA"])]);
+    const list = [...new Set(clean.length ? clean : ["ERA"])];
+    // один базовый актив под разными множителями контракта (PEPE и 1000PEPE)
+    // в одном списке — гарантированный «мусорный» спред: цены различаются на
+    // порядки, сигнальная математика про множители не знает (см. contract.ts).
+    // K-префикс (kPEPE) сознательно не сворачивается — неоднозначно с реальными
+    // тикерами на K (KAVA, KEY); килоконтракты под другим именем ловит ценовой
+    // страж в tick/openPosition
+    const byUnderlying = new Map<string, { sym: string; mult: number }>();
+    for (const sym of list) {
+      const { underlying, multiplier } = parseContract(sym);
+      const prev = byUnderlying.get(underlying);
+      if (prev && prev.mult !== multiplier)
+        throw new Error(
+          `Монеты ${prev.sym} и ${sym} — один базовый актив под разными множителями контракта (${prev.mult}× и ${multiplier}×): совместное наблюдение даст ложный спред. Оставьте одну из них`
+        );
+      byUnderlying.set(underlying, { sym, mult: multiplier });
+    }
+    data.symbols = JSON.stringify(list);
   }
   if (patch.venueA && VENUE_IDS.includes(patch.venueA as VenueId)) data.venueA = patch.venueA;
   if (patch.venueB && VENUE_IDS.includes(patch.venueB as VenueId)) data.venueB = patch.venueB;
@@ -143,6 +162,20 @@ export async function updateSettings(patch: UpdateSettingsInput): Promise<BotSet
   if (typeof patch.autoTrade === "boolean") data.autoTrade = patch.autoTrade;
   if (typeof patch.demoStartingBalanceUsdt === "number")
     data.demoStartingBalanceUsdt = Math.min(Math.max(patch.demoStartingBalanceUsdt, 10), 100_000_000);
+
+  // ── перекрёстная валидация по ИТОГОВОМУ состоянию (patch поверх текущих настроек) ──
+  const mergedVenueA = (data.venueA as string | undefined) ?? s.venueA;
+  const mergedVenueB = (data.venueB as string | undefined) ?? s.venueB;
+  if (mergedVenueA === mergedVenueB)
+    throw new Error(
+      "Биржи A и B совпадают: спред ищется между двумя РАЗНЫМИ биржами — выберите разные"
+    );
+  const mergedEntry = (data.entryThresholdPct as number | undefined) ?? s.entryThresholdPct;
+  const mergedExit = (data.exitThresholdPct as number | undefined) ?? s.exitThresholdPct;
+  if (mergedExit >= mergedEntry)
+    throw new Error(
+      `Порог выхода ${mergedExit}% должен быть меньше порога входа ${mergedEntry}%: выход срабатывает при сужении спреда, и при выходе ≥ входа позиция закрывалась бы сразу после открытия. Гистерезис: вход при чистой выгоде ≥ ${mergedEntry}%, выход — при схождении спреда до значения меньше порога`
+    );
   return db.botSettings.update({ where: { id: "main" }, data });
 }
 
@@ -312,14 +345,24 @@ function openFeesUsd(
   return round6(qty * longPrice * feeLong + qty * shortPrice * feeShort);
 }
 
-function closeFeesUsd(
+/**
+ * Комиссии закрытия по ставкам, ЗАФИКСИРОВАННЫМ на позиции при открытии
+ * (feeLongPct/feeShortPct). Раньше ставки брались из текущих настроек, а
+ * нога определялась сравнением с ТЕКУЩИМ venueA — смена бирж или комиссий
+ * при открытой позиции искажала PnL закрытия. Для позиций без зафиксированных
+ * ставок (открыты до этого поля) — запасной вариант из текущих настроек.
+ */
+function closeFeesForPosition(
+  pos: Pick<Position, "qtyBase" | "venueLong" | "venueShort" | "feeLongPct" | "feeShortPct">,
   s: BotSettings,
-  longVenue: "a" | "b",
-  qty: number,
-  longExit: number,
-  shortExit: number
+  longExitPrice: number,
+  shortExitPrice: number
 ): number {
-  return openFeesUsd(s, longVenue, qty, longExit, shortExit);
+  const feeLong = pos.feeLongPct ?? (pos.venueLong === s.venueA ? s.feeA : s.feeB);
+  const feeShort = pos.feeShortPct ?? (pos.venueShort === s.venueA ? s.feeA : s.feeB);
+  return round6(
+    pos.qtyBase * longExitPrice * (feeLong / 100) + pos.qtyBase * shortExitPrice * (feeShort / 100)
+  );
 }
 
 // ── Mutation lock (avoid double-open / double-close races) ─────────────────
@@ -373,6 +416,16 @@ export async function openPosition(
           errors.b ? `${s.venueB}: ${errors.b}` : "",
         ].filter(Boolean).join("; ")}`,
       };
+    // «мусорный» спред: одинаковый тикер может означать разные контракты
+    // (1000PEPE против PEPE, kPEPE против 1000PEPE, per-coin против
+    // per-contract) — цены различаются на порядки (см. contract.ts)
+    const midA = (a.bids[0][0] + a.asks[0][0]) / 2;
+    const midB = (b.bids[0][0] + b.asks[0][0]) / 2;
+    if (priceScaleMismatch(midA, midB))
+      return {
+        ok: false,
+        reason: `Отклонено: разные контракты под одним тикером — mid ${s.venueA} ≈ ${midA}, mid ${s.venueB} ≈ ${midB} (различие ${round6(Math.max(midA, midB) / Math.min(midA, midB))}×). Проверьте тикер (1000X / kX) и тип инструмента на обеих биржах`,
+      };
     const sig = computeEntrySignal(a, b, s.venueA, s.venueB, {
       tradeUsd: s.tradeUsdPerPair,
       feeA: s.feeA,
@@ -385,6 +438,10 @@ export async function openPosition(
       return { ok: false, reason: "Глубины стакана не хватает на полный объём (fillable < target)" };
 
     const fees = openFeesUsd(s, sig.longVenue, sig.qtyBaseTarget, sig.longEntryPrice, sig.shortEntryPrice);
+    // ставки комиссий фиксируются на позиции: закрытие считает по ним,
+    // а не по текущим настройкам (см. closeFeesForPosition)
+    const feeLongPct = sig.longVenue === "a" ? s.feeA : s.feeB;
+    const feeShortPct = sig.longVenue === "a" ? s.feeB : s.feeA;
     const forcedShortfall = Boolean(opts.force) && sig.depthShortfall;
     const pos = await db.position.create({
       data: {
@@ -400,6 +457,8 @@ export async function openPosition(
         entrySpreadPct: sig.grossEntrySpreadPct,
         entryNetEdgePct: sig.netEdgePct,
         feesOpenUsd: fees,
+        feeLongPct,
+        feeShortPct,
         status: "open",
       },
     });
@@ -459,7 +518,9 @@ export async function closePosition(
     );
     if (!exit.ok) return { ok: false, reason: exit.reason ?? "выход не рассчитан" };
 
-    const feesClose = closeFeesUsd(s, pos.venueLong === s.venueA ? "a" : "b", pos.qtyBase, exit.longExitPrice, exit.shortExitPrice);
+    // комиссии по ставкам, зафиксированным на позиции при открытии:
+    // смена бирж/комиссий в настройках не должна искажать PnL закрытия
+    const feesClose = closeFeesForPosition(pos, s, exit.longExitPrice, exit.shortExitPrice);
     const gross = round6(
       pos.qtyBase * (exit.longExitPrice - pos.entryLongPrice) +
         pos.qtyBase * (pos.entryShortPrice - exit.shortExitPrice)
@@ -562,7 +623,30 @@ export interface TickResult {
 
 const SAMPLE_KEEP = 400;
 
+/**
+ * Состояние тика на уровне процесса. Планировщик (src/lib/tick-scheduler.ts)
+ * по нему понимает, что свежий тик только что сделал браузерный цикл вкладки
+ * или предыдущий проход планировщика — и не дублирует его; флаг tickInFlight
+ * отсекает параллельные тики (браузерный HTTP + серверный проход).
+ */
+export const engineState = {
+  lastTickStartedAtMs: 0,
+  lastTickFinishedAtMs: 0,
+  tickInFlight: false,
+};
+
 export async function tick(activeSymbol?: string): Promise<TickResult> {
+  engineState.tickInFlight = true;
+  engineState.lastTickStartedAtMs = Date.now();
+  try {
+    return await tickInner(activeSymbol);
+  } finally {
+    engineState.tickInFlight = false;
+    engineState.lastTickFinishedAtMs = Date.now();
+  }
+}
+
+async function tickInner(activeSymbol?: string): Promise<TickResult> {
   const s = await getSettings();
   const symbols = parseSymbols(s);
   const venues: [VenueId, VenueId] = [s.venueA as VenueId, s.venueB as VenueId];
@@ -608,6 +692,27 @@ export async function tick(activeSymbol?: string): Promise<TickResult> {
     snap.bookA = { bid: a.bids[0][0], ask: a.asks[0][0] };
     snap.bookB = { bid: b.bids[0][0], ask: b.asks[0][0] };
 
+    // позиция этой монеты объявлена заранее: ценовой страж ниже должен знать,
+    // останавливает ли он мониторинг открытой позиции
+    const pos = openPositions.find((p) => p.symbol === base);
+
+    // «мусорный» спред: одинаковый тикер может означать разные контракты
+    // (1000PEPE против PEPE, kPEPE против 1000PEPE, per-coin против
+    // per-contract) — цены различаются на порядки (см. contract.ts).
+    // Сигнал не считается, сэмпл истории не пишется, авто-торговля блокирована
+    const midA = (a.bids[0][0] + a.asks[0][0]) / 2;
+    const midB = (b.bids[0][0] + b.asks[0][0]) / 2;
+    if (priceScaleMismatch(midA, midB)) {
+      const ratio = round6(Math.max(midA, midB) / Math.min(midA, midB));
+      snap.reason = `Разные контракты под одним тикером: mid ${s.venueA} ≈ ${midA}, mid ${s.venueB} ≈ ${midB} (различие ${ratio}×). Спред не рассчитывается, авто-торговля по монете заблокирована — проверьте тикер (1000X / kX) и тип инструмента на обеих биржах`;
+      if (pos) {
+        snap.action =
+          "Мониторинг открытой позиции остановлен: стаканы указывают на разные контракты — аварийные выходы по таким ценам дали бы бессмысленный PnL";
+      }
+      snapshots.push(snap);
+      continue;
+    }
+
     const sig = computeEntrySignal(a, b, s.venueA, s.venueB, {
       tradeUsd: s.tradeUsdPerPair,
       feeA: s.feeA,
@@ -632,8 +737,6 @@ export async function tick(activeSymbol?: string): Promise<TickResult> {
       snap.entry = decideEntry(sig, s.entryThresholdPct);
     }
 
-    // position monitoring (demo mode positions of this symbol)
-    const pos = openPositions.find((p) => p.symbol === base);
     // Позиция исполнялась на СВОЕЙ паре бирж. Если пользователь сменил
     // venueA/venueB в настройках, текущие стаканы a/b — ЧУЖИЕ: exit по ним
     // считать нельзя. Раньше такая позиция просто выпадала из мониторинга
@@ -670,7 +773,9 @@ export async function tick(activeSymbol?: string): Promise<TickResult> {
         bookShort
       );
       if (exit.ok) {
-        const feesClose = closeFeesUsd(s, pos.venueLong === s.venueA ? "a" : "b", pos.qtyBase, exit.longExitPrice, exit.shortExitPrice);
+        // комиссии по ставкам, зафиксированным на позиции при открытии:
+    // смена бирж/комиссий в настройках не должна искажать PnL закрытия
+    const feesClose = closeFeesForPosition(pos, s, exit.longExitPrice, exit.shortExitPrice);
         const unrl = round6(
           pos.qtyBase * (exit.longExitPrice - pos.entryLongPrice) +
             pos.qtyBase * (pos.entryShortPrice - exit.shortExitPrice) -
@@ -781,9 +886,9 @@ export async function tick(activeSymbol?: string): Promise<TickResult> {
           venueB: s.venueB,
           entrySpreadPct: sig.grossEntrySpreadPct,
           netEdgePct: sig.netEdgePct,
-          // mid-цены монеты для реал-тайм графика цены
-          midA: round6((a.bids[0][0] + a.asks[0][0]) / 2),
-          midB: round6((b.bids[0][0] + b.asks[0][0]) / 2),
+          // mid-цены монеты для реал-тайм графика цены (посчитаны выше, до стража)
+          midA: round6(midA),
+          midB: round6(midB),
           positionOpen: Boolean(pos),
         },
       });

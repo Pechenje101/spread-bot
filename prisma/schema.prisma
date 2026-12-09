@@ -69,6 +69,12 @@ model Position {
   entrySpreadPct  Float   // gross entry spread, %
   entryNetEdgePct Float
   feesOpenUsd     Float   @default(0)
+  // taker-ставки (%) обеих ног, ЗАФИКСИРОВАННЫЕ на момент открытия: закрытие
+  // считается по ним, а не по текущим настройкам — смена бирж/комиссий при
+  // открытой позиции не искажает PnL. null у позиций, открытых до этого поля:
+  // движок берёт ставки из текущих настроек (запасной вариант для старых строк)
+  feeLongPct      Float?
+  feeShortPct     Float?
   status          String   @default("open") // open | closed
   exitLongPrice   Float?
   exitShortPrice  Float?

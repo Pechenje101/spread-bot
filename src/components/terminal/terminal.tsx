@@ -147,8 +147,12 @@ export function Terminal() {
           bookShort
         );
         if (exit.ok) {
-          const feeLong = ((row.venueLong === venueA ? settings.feeA : settings.feeB) || 0) / 100;
-          const feeShort = ((row.venueShort === venueA ? settings.feeA : settings.feeB) || 0) / 100;
+          // комиссии закрытия — по ставкам, ЗАФИКСИРОВАННЫМ на позиции при
+          // открытии (паритет с engine.closeFeesForPosition): смена бирж или
+          // комиссий в настройках не искажает нереализованный PnL. null —
+          // позиции старого формата: запасной вариант из текущих настроек
+          const feeLong = (row.feeLongPct ?? (row.venueLong === venueA ? settings.feeA : settings.feeB)) / 100;
+          const feeShort = (row.feeShortPct ?? (row.venueShort === venueA ? settings.feeA : settings.feeB)) / 100;
           const feesClose =
             row.qtyBase * exit.longExitPrice * feeLong +
             row.qtyBase * exit.shortExitPrice * feeShort;
@@ -761,8 +765,9 @@ export function Terminal() {
           <span>
             Демо: сделки симулируются по реальным ценам обеих бирж — с комиссиями и глубиной
             стакана (VWAP, средняя цена объёма). Обновление каждые {Math.round(pollMs / 1000)} с,
-            пока открыта вкладка. Непонятный термин — наведите на подпись со ⓘ; общая справка —
-            кнопка «Как это работает» в шапке.
+            пока открыта вкладка; при скрытой или закрытой вкладке тики продолжает делать
+            сервер — авто-торговля не останавливается. Непонятный термин — наведите на подпись
+            со ⓘ; общая справка — кнопка «Как это работает» в шапке.
           </span>
           <span className="num">
             {paused ? "ПАУЗА · " : ""}сигналы считаются по исполняемым ценам ask/bid, а не по

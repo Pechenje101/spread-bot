@@ -276,3 +276,54 @@ describe("режим real: терминал не исполняет", () => {
     expect(await t.db.position.count()).toBe(0);
   });
 });
+
+describe("комиссии фиксируются на позиции", () => {
+  it("смена комиссий в настройках после открытия не меняет PnL закрытия", async () => {
+    await t.engine.updateSettings({ feeA: 0.04, feeB: 0.055 });
+    const id = await openAtEntrySpread1();
+    const pos0 = await position(id);
+    expect(pos0?.feeLongPct).toBe(0.04); // лонг-нога на venueA (aster)
+    expect(pos0?.feeShortPct).toBe(0.055);
+
+    // пользователь поднял комиссии ПОСЛЕ открытия — закрытие обязано считать
+    // по ставкам момента открытия, иначе PnL плавает вместе с настройками
+    await t.engine.updateSettings({ feeA: 0.5, feeB: 0.5 });
+    exitQuotes(100.0, 100.1);
+    const res = await t.engine.closePosition(id, "manual");
+    expect(res.ok).toBe(true);
+
+    const pos = await position(id);
+    const feesClose = (10 * 100 * 0.04 + 10 * 100.1 * 0.055) / 100; // 0.95055
+    expect(pos?.feesCloseUsd).toBeCloseTo(feesClose, 6);
+    const gross = 10 * (100 - 100) + 10 * (101 - 100.1); // 9
+    expect(pos?.netPnlUsd).toBeCloseTo(gross - (pos?.feesOpenUsd ?? 0) - feesClose, 6);
+    expect(pos?.netPnlUsd).toBeCloseTo(7.09395, 6);
+  });
+
+  it("позиция старого формата (без зафиксированных ставок) — запасной вариант из текущих настроек", async () => {
+    await t.engine.updateSettings({ feeA: 0.1, feeB: 0.2 });
+    const row = await t.db.position.create({
+      data: {
+        mode: "demo",
+        symbol: "ERA",
+        venueLong: "aster",
+        venueShort: "bybit",
+        qtyBase: 10,
+        tradeUsd: 1000,
+        leverage: 1,
+        entryLongPrice: 100,
+        entryShortPrice: 101,
+        entrySpreadPct: 1,
+        entryNetEdgePct: 0.5,
+        feesOpenUsd: 0.9555,
+        status: "open",
+      },
+    });
+    exitQuotes(100.0, 100.1);
+    const res = await t.engine.closePosition(row.id, "manual");
+    expect(res.ok).toBe(true);
+    // feeLongPct/feeShortPct = null → текущие настройки 0.1% и 0.2%
+    const feesClose = (10 * 100 * 0.1 + 10 * 100.1 * 0.2) / 100; // 3.002
+    expect((await position(row.id))?.feesCloseUsd).toBeCloseTo(feesClose, 6);
+  });
+});

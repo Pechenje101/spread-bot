@@ -249,3 +249,46 @@ describe("кулдаун ре-входа после аварийного зак�
     expect(snapOf(r, "DOOD").action).toContain("Открыто по сигналу");
   });
 });
+
+describe("мусорные спреды: разные контракты под одним тикером", () => {
+  it("цены различаются в 1000× (PEPE против 1000PEPE): сигнала нет, авто-входа нет, сэмпл не пишется", async () => {
+    await t.engine.updateSettings({ symbols: ["ERA"], autoTrade: true, entryThresholdPct: 0.3 });
+    pairQuotes(t, "ERA", 100, 0.1); // mid B в 1000 раз меньше mid A
+    const snap = snapOf(await t.engine.tick(), "ERA");
+    expect(snap.ok).toBe(true); // стаканы получены — они «не на одной шкале»
+    expect(snap.reason).toContain("Разные контракты");
+    expect(snap.sig).toBeUndefined();
+    expect(snap.entry).toBe(false);
+    expect(await openCount()).toBe(0);
+    expect(await t.db.spreadSample.count({ where: { symbol: "ERA" } })).toBe(0);
+  });
+
+  it("расхождение ровно на пороге (5×) ещё считается спредом, а не мусором", async () => {
+    await t.engine.updateSettings({ symbols: ["ERA"], autoTrade: false });
+    pairQuotes(t, "ERA", 100, 20); // ровно 5× — граница стража
+    const snap = snapOf(await t.engine.tick(), "ERA");
+    expect(snap.reason).toBeUndefined();
+    expect(snap.sig).toBeDefined();
+  });
+
+  it("открытая позиция при разъехавшихся контрактах: мониторинг остановлен с громкой пометкой, позиция не закрывается по мусорным ценам", async () => {
+    await t.engine.updateSettings({ symbols: ["ERA"], autoTrade: true, entryThresholdPct: 0.6 });
+    pairQuotes(t, "ERA", 100, 102);
+    await t.engine.openPosition("ERA");
+    expect(await openCount()).toBe(1);
+    pairQuotes(t, "ERA", 100, 0.1); // «смена контракта» на одной из бирж
+    const snap = snapOf(await t.engine.tick(), "ERA");
+    expect(snap.reason).toContain("Разные контракты");
+    expect(snap.action).toContain("Мониторинг открытой позиции остановлен");
+    expect(await openCount()).toBe(1);
+  });
+
+  it("openPosition отвергает открытие по разъехавшимся контрактам", async () => {
+    await t.engine.updateSettings({ symbols: ["ERA"], autoTrade: false });
+    pairQuotes(t, "ERA", 100, 0.1);
+    const res = await t.engine.openPosition("ERA");
+    expect(res.ok).toBe(false);
+    expect(res.reason).toContain("разные контракты");
+    expect(await openCount()).toBe(0);
+  });
+});

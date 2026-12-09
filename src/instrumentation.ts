@@ -22,7 +22,27 @@ import { MISSING_TOKEN_MESSAGE, readTerminalToken } from "@/lib/auth-token";
  */
 export async function register() {
   if (process.env.NEXT_RUNTIME !== "nodejs") return;
-  if (process.env.NODE_ENV !== "production" || readTerminalToken()) return;
-  console.error(MISSING_TOKEN_MESSAGE);
-  process.exit(1);
+  if (process.env.NODE_ENV === "production" && !readTerminalToken()) {
+    console.error(MISSING_TOKEN_MESSAGE);
+    process.exit(1);
+    return; // process.exit замокан в unit-тестах — не продолжаем
+  }
+
+  // Серверный тик-планировщик: авто-торговля и сбор истории не должны
+  // зависеть от открытой вкладки — браузер ставит таймеры фоновой вкладки
+  // на паузу (document.hidden). Планировщик сам пропускает проход, если
+  // свежий тик уже сделал браузер (tick-scheduler.ts), поэтому при открытой
+  // вкладке поведение прежнее. В unit-тестах register() проверяется без
+  // базы — планировщик там не нужен (VITEST выставляет сам vitest).
+  if (process.env.VITEST) return;
+  try {
+    const { startTickScheduler } = await import("@/lib/tick-scheduler");
+    startTickScheduler();
+  } catch (e) {
+    // планировщик — усиление, а не критичный путь: браузерный цикл вкладки
+    // продолжает работать как раньше
+    console.error(
+      `[instrumentation] tick-scheduler не запущен: ${e instanceof Error ? e.message : e}`
+    );
+  }
 }

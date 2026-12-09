@@ -8,7 +8,7 @@
  */
 
 import { NextRequest } from "next/server";
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 
 import { setupTestDb, type TestDb } from "./helpers/testdb";
 
@@ -146,5 +146,70 @@ describe("маршруты", () => {
         "venueA", "venueB",
       ].sort()
     );
+  });
+});
+
+describe("перекрёстная валидация настроек (ошибка вместо тихого сохранения)", () => {
+  const rawPut = async (body: unknown) =>
+    routes.PUT(
+      new NextRequest("http://localhost/api/settings", {
+        method: "PUT",
+        body: JSON.stringify(body),
+        headers: { "content-type": "application/json" },
+      })
+    );
+
+  beforeEach(async () => {
+    const r = await put({ venueA: "aster", venueB: "bybit", entryThresholdPct: 0.6, exitThresholdPct: 0.2 });
+    expect(r.status).toBe(200);
+  });
+
+  it("venueA == venueB (итоговое состояние) отклоняется с объяснением", async () => {
+    const res = await rawPut({ venueA: "bybit" }); // venueB уже bybit
+    expect(res.status).toBe(400);
+    expect((await res.json() as { error: string }).error).toContain("совпадают");
+    expect((await stored()).venueA).toBe("aster"); // частичного сохранения нет
+  });
+
+  it("обе биржи одинаковые в одном patch — тоже отклонение", async () => {
+    const res = await rawPut({ venueA: "okx", venueB: "okx" });
+    expect(res.status).toBe(400);
+  });
+
+  it("exit ≥ entry: patch выхода выше входа отклоняется", async () => {
+    const res = await rawPut({ exitThresholdPct: 0.6 });
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: string }).error).toContain("меньше порога входа");
+    expect((await stored()).exitThresholdPct).toBe(0.2);
+  });
+
+  it("exit ≥ entry: patch входа ниже выхода отклоняется", async () => {
+    const res = await rawPut({ entryThresholdPct: 0.1 }); // exit 0.2 ≥ entry 0.1
+    expect(res.status).toBe(400);
+  });
+
+  it("exit == entry отклоняется: позиция закрывалась бы сразу после открытия", async () => {
+    const res = await rawPut({ entryThresholdPct: 0.6, exitThresholdPct: 0.6 });
+    expect(res.status).toBe(400);
+  });
+
+  it("валидная пара проходит: exit строго меньше entry", async () => {
+    const r = await put({ entryThresholdPct: 0.6, exitThresholdPct: 0.59 });
+    expect(r.status).toBe(200);
+    expect(r.settings.exitThresholdPct).toBe(0.59);
+  });
+
+  it("watchlist: один актив под разными множителями (PEPE и 1000PEPE) отклоняется", async () => {
+    await put({ symbols: ["ERA"] });
+    const res = await rawPut({ symbols: ["PEPE", "1000PEPE"] });
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: string }).error).toContain("разными множителями");
+    expect((await stored()).symbols).toEqual(["ERA"]);
+  });
+
+  it("watchlist: разные активы и одинаковые множители проходят (KAVA и AVA — разные монеты)", async () => {
+    const r = await put({ symbols: ["KAVA", "AVA", "SOL"] });
+    expect(r.status).toBe(200);
+    expect(r.settings.symbols).toEqual(["KAVA", "AVA", "SOL"]);
   });
 });
